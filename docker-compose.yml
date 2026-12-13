@@ -1,0 +1,71 @@
+# error302 Connect — development stack on your own machine. KES 0 recurring.
+#   docker compose up -d --build
+#   API: http://127.0.0.1:3100/v1/health   Postgres: 127.0.0.1:5433
+# For production, put HTTPS in front (Caddy/nginx reverse proxy) and point the
+# Android gateway and Mireli at the public origin. Secrets come from .env.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    command: ["postgres", "-c", "max_connections=50"]
+    environment:
+      POSTGRES_USER: ${E302_PG_USER:-error302}
+      POSTGRES_PASSWORD: ${E302_PG_PASSWORD:-replace_me_local_only}
+      POSTGRES_DB: ${E302_PG_DB:-error302_connect}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - connect-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: error302-connect:local
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "3100"
+      DATABASE_URL: postgresql://${E302_PG_USER:-error302}:${E302_PG_PASSWORD:-replace_me_local_only}@postgres:5432/${E302_PG_DB:-error302_connect}?schema=public
+      E302_OTP_SECRET: ${E302_OTP_SECRET:?set E302_OTP_SECRET in .env (32+ chars)}
+      E302_ENCRYPTION_KEY: ${E302_ENCRYPTION_KEY:?set E302_ENCRYPTION_KEY in .env (64 hex chars)}
+      E302_ADMIN_TOKEN: ${E302_ADMIN_TOKEN:-}
+      E302_ALLOW_MOCK: "false"
+      E302_SUPPORTED_COUNTRIES: ${E302_SUPPORTED_COUNTRIES:-KE}
+    ports:
+      - "127.0.0.1:3100:3100"
+    command: ["sh", "-c", "npx prisma migrate deploy && node dist/src/server.js"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3100/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: error302-connect:local
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://${E302_PG_USER:-error302}:${E302_PG_PASSWORD:-replace_me_local_only}@postgres:5432/${E302_PG_DB:-error302_connect}?schema=public
+      E302_OTP_SECRET: ${E302_OTP_SECRET:?set E302_OTP_SECRET in .env (32+ chars)}
+      E302_ENCRYPTION_KEY: ${E302_ENCRYPTION_KEY:?set E302_ENCRYPTION_KEY in .env (64 hex chars)}
+    command: ["node", "dist/src/worker.js"]
+
+volumes:
+  connect-db:

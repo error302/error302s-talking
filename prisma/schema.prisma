@@ -1,0 +1,365 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// error302 Connect — tenant-aware core schema.
+// Money is stored as integer minor units (KES cents). OTP codes are stored only
+// as keyed HMAC hashes. Message payloads are encrypted (AES-256-GCM) before save.
+
+enum Env {
+  TEST
+  LIVE
+}
+enum ApiKeyStatus {
+  ACTIVE
+  REVOKED
+  EXPIRED
+}
+enum GatewayStatus {
+  PENDING
+  ACTIVE
+  PAUSED
+  REVOKED
+}
+enum MessageStatus {
+  QUEUED
+  ASSIGNED
+  PROCESSING
+  SUBMITTED
+  DELIVERED
+  FAILED
+  EXPIRED
+  CANCELLED
+  UNKNOWN
+}
+enum AttemptOutcome {
+  CLAIMED
+  SENT
+  DELIVERY_CONFIRMED
+  FAILED
+  UNKNOWN
+}
+enum OtpStatus {
+  PENDING
+  VERIFIED
+  CONSUMED
+  EXPIRED
+  CANCELLED
+  LOCKED
+}
+enum LedgerKind {
+  RESERVE
+  SETTLE
+  REFUND
+  ADJUSTMENT
+}
+enum WebhookEventKind {
+  DELIVERED
+  FAILED
+  EXPIRED
+}
+
+model Organization {
+  id        String   @id @default(cuid())
+  name      String
+  createdAt DateTime @default(now())
+  projects  Project[]
+  wallets   CreditWallet[]
+  @@index([createdAt])
+}
+
+model Project {
+  id                 String   @id @default(cuid())
+  organizationId     String
+  organization       Organization @relation(fields: [organizationId], references: [id])
+  name               String
+  slug               String   @unique
+  env                Env      @default(LIVE)
+  smsEnabled         Boolean  @default(false) // generic SMS stays disabled until approved
+  otpEnabled         Boolean  @default(true)
+  dailyLimit         Int      @default(500)
+  perPhoneDailyLimit Int      @default(12)
+  suspendedAt        DateTime?
+  senderIdentities   SenderIdentity[]
+  apiKeys            ApiKey[]
+  messages           SmsMessage[]
+  otpChallenges      OtpChallenge[]
+  templates          MessageTemplate[]
+  webhooks           WebhookEndpoint[]
+  usageRecords       UsageRecord[]
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+  @@index([organizationId])
+}
+
+model ApiKey {
+  id           String       @id @default(cuid())
+  projectId    String
+  project      Project      @relation(fields: [projectId], references: [id])
+  prefix       String       // e302_live_ / e302_test_ (public prefix segment)
+  secretHash   String       @unique // SHA-256 hex of the full key; plaintext shown once
+  label        String       @default("")
+  scopes       String[]     @default([]) // sms:send, otp:request, otp:verify, usage:read
+  status       ApiKeyStatus @default(ACTIVE)
+  expiresAt    DateTime?
+  lastUsedAt   DateTime?
+  ipAllowlist  String[]     @default([])
+  createdAt    DateTime     @default(now())
+  revokedAt    DateTime?
+  @@index([projectId, status])
+  @@index([secretHash])
+}
+
+model Gateway {
+  id                String        @id @default(cuid())
+  projectId         String?       // optional home project; gateways serve the pool
+  deviceName        String
+  credentialHash    String        @unique // SHA-256 of the device secret (shown once at pairing)
+  status            GatewayStatus @default(PENDING)
+  simLabel          String        @default("")
+  networkName       String        @default("")
+  subscriptionId    Int?          // Android subscription index for dual-SIM selection
+  dailyLimit        Int           @default(200)
+  sentToday         Int           @default(0)
+  sentTodayDate     String        @default("") // YYYY-MM-DD (local counter reset)
+  paused            Boolean       @default(false)
+  batteryLevel      Int?
+  appVersion        String        @default("")
+  lastHeartbeatAt   DateTime?
+  pairedAt          DateTime?
+  revokedAt         DateTime?
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+  heartbeats        GatewayHeartbeat[]
+  messages          SmsMessage[]
+  attempts          SmsAttempt[]
+  @@index([status, paused, lastHeartbeatAt])
+  @@index([projectId])
+}
+
+model GatewayHeartbeat {
+  id           String   @id @default(cuid())
+  gatewayId    String
+  gateway      Gateway  @relation(fields: [gatewayId], references: [id], onDelete: Cascade)
+  batteryLevel Int?
+  networkName  String   @default("")
+  simLabel     String   @default("")
+  queuedLocal  Int      @default(0)
+  submitted    Int      @default(0)
+  delivered    Int      @default(0)
+  failed       Int      @default(0)
+  paused       Boolean  @default(false)
+  appVersion   String   @default("")
+  createdAt    DateTime @default(now())
+  @@index([gatewayId, createdAt(sort: Desc)])
+}
+
+model SmsMessage {
+  id              String        @id @default(cuid())
+  projectId       String
+  project         Project       @relation(fields: [projectId], references: [id])
+  gatewayId       String?
+  gateway         Gateway?      @relation(fields: [gatewayId], references: [id])
+  idempotencyKey  String
+  toPhone         String        // canonical E.164
+  fromLabel       String        @default("") // approved sender identity label, never spoofed
+  bodyCiphertext  String        @db.Text // AES-256-GCM; plaintext only held in memory
+  bodyPreviewHash String        @default("") // HMAC of body for dedupe/audit without plaintext
+  segments        Int           @default(1)
+  priority        Int           @default(5) // 1 (highest) .. 9
+  status          MessageStatus @default(QUEUED)
+  attempts        SmsAttempt[]
+  reports         DeliveryReport[]
+  webhookDeliveries WebhookDelivery[]
+  claimToken      String?       // single-use claim guard; cleared on terminal states
+  claimedAt       DateTime?
+  claimExpiresAt  DateTime?
+  retryCount      Int           @default(0)
+  nextRetryAt     DateTime?
+  expiresAt       DateTime
+  submittedAt     DateTime?
+  deliveredAt     DateTime?
+  failedAt        DateTime?
+  failureCode     String        @default("")
+  failureDetail   String        @default("")
+  costCents       Int           @default(0) // estimated, integer KES cents
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  @@unique([projectId, idempotencyKey])
+  @@index([status, priority, nextRetryAt, expiresAt])
+  @@index([projectId, createdAt(sort: Desc)])
+  @@index([toPhone, createdAt(sort: Desc)])
+  @@index([gatewayId, status])
+}
+
+model SmsAttempt {
+  id          String         @id @default(cuid())
+  messageId   String
+  message     SmsMessage     @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  gatewayId   String?
+  gateway     Gateway?       @relation(fields: [gatewayId], references: [id])
+  outcome     AttemptOutcome @default(CLAIMED)
+  providerRef String         @default("")
+  detail      String         @default("")
+  createdAt   DateTime       @default(now())
+  @@index([messageId, createdAt])
+  @@index([gatewayId, createdAt(sort: Desc)])
+}
+
+model DeliveryReport {
+  id        String     @id @default(cuid())
+  messageId String
+  message   SmsMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  status    MessageStatus
+  detail    String     @default("")
+  createdAt DateTime   @default(now())
+  @@index([messageId, createdAt])
+}
+
+model OtpChallenge {
+  id            String    @id @default(cuid())
+  projectId     String
+  project       Project   @relation(fields: [projectId], references: [id])
+  phone         String    // canonical E.164
+  purpose       String    @default("login") // login | register | link_phone | recover | sensitive_action | 2fa
+  appKey        String    @default("") // binding: application that requested the code
+  sessionRef    String    @default("") // binding: caller session reference (hashed by caller if sensitive)
+  destinationKey String   @default("") // HMAC(phone) for rate-limit keys without storing raw lookups
+  codeHash      String    // HMAC-SHA256(challengeId:code); code itself never stored
+  messageId     String?   // SmsMessage that carries the code (no FK: challenges outlive purged messages)
+  status        OtpStatus @default(PENDING)
+  attempts      Int       @default(0)
+  maxAttempts   Int       @default(5)
+  expiresAt     DateTime
+  consumedAt    DateTime?
+  verifiedAt    DateTime?
+  createdAt     DateTime  @default(now())
+  @@index([phone, status, createdAt(sort: Desc)])
+  @@index([projectId, createdAt(sort: Desc)])
+  @@index([expiresAt])
+}
+
+model MessageTemplate {
+  id        String  @id @default(cuid())
+  projectId String
+  project   Project @relation(fields: [projectId], references: [id])
+  key       String  // e.g. otp.login
+  locale    String  @default("en") // en | sw
+  body      String  @db.Text // uses {code} placeholder
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@unique([projectId, key, locale])
+}
+
+model SenderIdentity {
+  id        String   @id @default(cuid())
+  projectId String
+  project   Project  @relation(fields: [projectId], references: [id])
+  label     String   // approved label e.g. "Mireli"; displayed as-is, never impersonated
+  status    String   @default("pending") // pending | approved | revoked
+  createdAt DateTime @default(now())
+  @@unique([projectId, label])
+}
+
+model RateLimitEvent {
+  id        String   @id @default(cuid())
+  scope     String   // phone | project | ip | gateway
+  keyHash   String   // HMAC of the scoped identifier
+  action    String   // otp_request | otp_verify_fail | sms_send | login
+  createdAt DateTime @default(now())
+  @@index([scope, keyHash, createdAt(sort: Desc)])
+}
+
+model WebhookEndpoint {
+  id        String   @id @default(cuid())
+  projectId String
+  project   Project  @relation(fields: [projectId], references: [id])
+  url       String
+  secretHash String  @default("") // HMAC-SHA256 signing secret hash (secret shown once)
+  events    String[] @default([])
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+  deliveries WebhookDelivery[]
+  @@index([projectId])
+}
+
+model WebhookDelivery {
+  id         String          @id @default(cuid())
+  endpointId String
+  endpoint   WebhookEndpoint @relation(fields: [endpointId], references: [id], onDelete: Cascade)
+  messageId  String
+  message    SmsMessage      @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  event      WebhookEventKind
+  statusCode Int?
+  delivered  Boolean         @default(false)
+  attempts   Int             @default(0)
+  createdAt  DateTime        @default(now())
+  @@index([endpointId, createdAt(sort: Desc)])
+}
+
+model UsageRecord {
+  id        String   @id @default(cuid())
+  projectId String
+  project   Project  @relation(fields: [projectId], references: [id])
+  messageId String?
+  kind      String   // sms_sent | otp_requested | otp_verified | api_request
+  units     Int      @default(1)
+  costCents Int      @default(0)
+  createdAt DateTime @default(now())
+  @@index([projectId, createdAt(sort: Desc)])
+}
+
+model CreditWallet {
+  id            String   @id @default(cuid())
+  organizationId String
+  organization  Organization @relation(fields: [organizationId], references: [id])
+  currency      String   @default("KES")
+  balanceCents  Int      @default(0)
+  reservedCents Int      @default(0)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  ledger        CreditLedger[]
+  @@unique([organizationId, currency])
+}
+
+model CreditLedger {
+  id        String      @id @default(cuid())
+  walletId  String
+  wallet    CreditWallet @relation(fields: [walletId], references: [id])
+  kind      LedgerKind
+  amountCents Int       // signed minor units
+  ref       String      @default("") // message/project reference
+  createdAt DateTime    @default(now())
+  @@index([walletId, createdAt(sort: Desc)])
+}
+
+model BillingTransaction {
+  id          String   @id @default(cuid())
+  walletId    String
+  amountCents Int
+  method      String   @default("manual") // manual | mpesa (future, approved only)
+  reference   String   @unique
+  status      String   @default("pending")
+  createdAt   DateTime @default(now())
+  @@index([walletId, createdAt(sort: Desc)])
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  actorType String   @default("admin") // admin | api_key | gateway | system
+  actorId   String   @default("")
+  projectId String?
+  action    String
+  entity    String   @default("")
+  entityId  String   @default("")
+  detail    String   @default("") // masked identifiers only; never secrets or OTPs
+  ipHash    String   @default("")
+  createdAt DateTime @default(now())
+  @@index([createdAt(sort: Desc)])
+  @@index([projectId, createdAt(sort: Desc)])
+}

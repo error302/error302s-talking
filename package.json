@@ -1,0 +1,29 @@
+{
+  "name": "error302-connect",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "error302 Labs proprietary SMS gateway and phone authentication platform",
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "start": "tsx src/server.ts",
+    "worker": "tsx src/worker.ts",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "db:generate": "prisma generate",
+    "db:push": "prisma db push",
+    "db:migrate": "prisma migrate dev",
+    "db:deploy": "prisma migrate deploy"
+  },
+  "dependencies": {
+    "@prisma/client": "6.19.3",
+    "libphonenumber-js": "1.12.26"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "prisma": "6.19.3",
+    "tsx": "4.20.6",
+    "typescript": "^5",
+    "vitest": "2.1.9"
+  }
+}

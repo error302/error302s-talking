@@ -1,0 +1,21 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+deploy/
+*.log
+*.tsbuildinfo
+next-env.d.ts
+__pycache__/
+*.pyc
+
+# Android gateway build output and local settings
+apps/android-gateway/.gradle/
+apps/android-gateway/app/build/
+apps/android-gateway/build/
+apps/android-gateway/local.properties
+apps/android-gateway/.idea/
+apps/android-gateway/*.iml
+apps/admin-dashboard/node_modules/
+apps/admin-dashboard/.next/
