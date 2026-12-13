@@ -1,0 +1,52 @@
+/* Connect admin — Mireli palette: deep ink-teal + mint. System fonts only. */
+:root {
+  --ink: #102635;
+  --ink-2: #244456;
+  --mint: #69dfb4;
+  --mint-d: #3dbf95;
+  --muted: #5b7484;
+  --line: #dce5ea;
+  --card: #ffffff;
+  --bad: #b3261e;
+}
+* { box-sizing: border-box; }
+a { color: var(--ink-2); }
+button { font: inherit; }
+.e302-wrap { max-width: 1120px; margin: 0 auto; padding: 20px 16px 64px; }
+.e302-topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 6px 0 16px; }
+.e302-brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 20px; letter-spacing: -0.02em; }
+.e302-brand .dot { width: 30px; height: 30px; border-radius: 9px; background: var(--ink); color: var(--mint); display: grid; place-items: center; font-size: 15px; font-weight: 800; }
+.e302-brand small { display: block; font-size: 11px; font-weight: 600; color: var(--muted); letter-spacing: 0.08em; text-transform: uppercase; }
+.e302-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.e302-tab { border: 1px solid var(--line); background: #fff; color: var(--ink); border-radius: 999px; padding: 8px 14px; font-size: 14px; font-weight: 600; cursor: pointer; }
+.e302-tab[aria-selected="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
+.e302-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin: 14px 0; }
+.e302-card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; }
+.e302-card h3 { margin: 0 0 4px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+.e302-card .num { font-size: 28px; font-weight: 800; letter-spacing: -0.02em; }
+.e302-card .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.e302-panel { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px; margin-top: 14px; }
+.e302-panel h2 { margin: 0 0 10px; font-size: 17px; }
+table.e302-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+table.e302-table th { text-align: left; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); padding: 8px 8px; border-bottom: 1px solid var(--line); }
+table.e302-table td { padding: 9px 8px; border-bottom: 1px solid #eef2f4; vertical-align: top; }
+.e302-badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; background: #e8f6f0; color: #14664a; }
+.e302-badge.bad { background: #fdecea; color: var(--bad); }
+.e302-badge.warn { background: #fff4e0; color: #92600a; }
+.e302-badge.mute { background: #eef2f4; color: var(--muted); }
+.e302-btn { border: 0; border-radius: 999px; padding: 9px 16px; font-weight: 700; cursor: pointer; background: var(--ink); color: #fff; }
+.e302-btn.mint { background: var(--mint); color: var(--ink); }
+.e302-btn.ghost { background: transparent; border: 1px solid var(--line); color: var(--ink); }
+.e302-btn.danger { background: #fff; border: 1px solid #f2c6c0; color: var(--bad); }
+.e302-btn:disabled { opacity: 0.55; cursor: default; }
+.e302-input, .e302-select { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: #fff; font-size: 15px; }
+.e302-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: end; }
+.e302-row > * { flex: 1 1 180px; }
+.e302-row .grow0 { flex: 0 0 auto; }
+.e302-error { background: #fdecea; color: var(--bad); border-radius: 10px; padding: 10px 12px; font-size: 14px; margin-top: 12px; }
+.e302-ok { background: #e8f6f0; color: #14664a; border-radius: 10px; padding: 10px 12px; font-size: 14px; margin-top: 12px; }
+.e302-secret { font-family: ui-monospace, Consolas, monospace; background: var(--ink); color: var(--mint); border-radius: 10px; padding: 12px; word-break: break-all; font-size: 14px; margin-top: 8px; }
+.e302-muted { color: var(--muted); font-size: 13px; }
+.e302-signin { max-width: 420px; margin: 8vh auto 0; }
+.e302-signin h1 { font-size: 26px; margin: 0 0 6px; letter-spacing: -0.02em; }
+.stack { display: grid; gap: 10px; margin-top: 14px; }
