@@ -1,0 +1,1461 @@
+diff --git a/.env.docker.example b/.env.docker.example
+index 03421d7..8c2d039 100644
+--- a/.env.docker.example
++++ b/.env.docker.example
+@@ -68,9 +68,8 @@ MPESA_ENVIRONMENT=sandbox
+ 
+ # --- driver platform (optional; required to open production intake) ---------
+ # DRIVER_AUTH_SECRET=
+-# AT_USERNAME=
+-# AT_API_KEY=
+-# AT_SENDER_ID=
++# E302_CONNECT_BASE_URL=
++# E302_API_KEY=
+ # AWS_REGION=
+ # DRIVER_DOCUMENT_BUCKET=
+ # DRIVER_SCAN_COMMAND=
+diff --git a/.env.example b/.env.example
+index 3bff8da..d6cf390 100644
+--- a/.env.example
++++ b/.env.example
+@@ -11,9 +11,9 @@ MPESA_MODE="live"
+ MPESA_ENVIRONMENT="sandbox"
+ # Production OTP/authentication integration is still required. Demo login is local-only.
+ DRIVER_AUTH_SECRET=""
+-AT_USERNAME=""
+-AT_API_KEY=""
+-AT_SENDER_ID=""
++# error302 Connect (our own SMS gateway). Server-side only.
++E302_CONNECT_BASE_URL=""
++E302_API_KEY=""
+ AWS_REGION="eu-north-1"
+ DRIVER_DOCUMENT_BUCKET=""
+ # Absolute path to a configured ClamAV scanner; no shell commands here.
+diff --git a/scripts/e2e-connect.mjs b/scripts/e2e-connect.mjs
+new file mode 100644
+index 0000000..214ca6c
+--- /dev/null
++++ b/scripts/e2e-connect.mjs
+@@ -0,0 +1,326 @@
++// End-to-end check: Mireli Web login form -> Mireli server -> error302 Connect
++// -> queued SMS job -> read the job body (what the gateway phone receives) ->
++// type the code in the browser -> Mireli session.
++//
++// No real SMS is sent. The "gateway phone" step reads the queued job the same
++// way the Android gateway app does (claim + decrypt) and reports it as
++// submitted. Needs playwright-core (`npm i --no-save playwright-core`) and a
++// local Postgres for Connect on 127.0.0.1:5544: Docker container e302-pg-test
++// (postgres:16-alpine, user/db error302/error302_connect, password
++// replace_me_local_only). This script runs Connect's `prisma migrate deploy`
++// itself, so it works from an empty database.
++// Run: node scripts/e2e-connect.mjs
++// The SQLite Prisma client is generated into node_modules/.prisma/client
++// (same output preview-local.mjs uses); the running dev server needs that
++// client for the whole run, so this script restores the normal PostgreSQL
++// client in a finally block after both servers stop, and also on any failure
++// after generation succeeded. Override the Chromium path with E2E_CHROMIUM_PATH.
++import { spawn, spawnSync } from "node:child_process";
++import { randomBytes } from "node:crypto";
++import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
++import { dirname, join, resolve } from "node:path";
++import { fileURLToPath } from "node:url";
++
++const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
++const localDir = join(root, ".local-e2e");
++mkdirSync(localDir, { recursive: true });
++
++const CONNECT_PORT = 3310;
++const WEB_PORT = 3311;
++const CONNECT_BASE = `http://127.0.0.1:${CONNECT_PORT}`;
++// Use `localhost`, not 127.0.0.1: Next derives the trusted origin from the
++// Host header, which Playwright sends as `localhost:3311` here.
++const WEB_BASE = `http://localhost:${WEB_PORT}`;
++const PHONE_INPUT = "0701305081";
++const POSTGRES_SCHEMA = join(root, "prisma/schema.prisma");
++const CONNECT_DIR = join(root, "..", "error302-connect");
++const CONNECT_DATABASE_URL = "postgresql://error302:replace_me_local_only@127.0.0.1:5544/error302_connect?schema=public";
++
++/** Restore the normal PostgreSQL Prisma client. Best-effort: never masks the real result. */
++function restorePrismaClient() {
++  try {
++    const result = spawnSync(process.execPath, [join(root, "node_modules/prisma/build/index.js"), "generate", "--schema", POSTGRES_SCHEMA], {
++      cwd: root, stdio: "inherit",
++    });
++    if (result.status !== 0) {
++      console.error("[e2e] WARNING: PostgreSQL Prisma client restore exited non-zero; run `npx prisma generate` to fix.");
++    }
++  } catch (error) {
++    console.error("[e2e] WARNING: PostgreSQL Prisma client restore failed; run `npx prisma generate` to fix.", error);
++  }
++}
++const PHONE_E164 = "+254701305081";
++
++const ADMIN_TOKEN = "e2e-admin-token-do-not-use-in-production";
++const connectEnv = {
++  ...process.env,
++  NODE_ENV: "development",
++  PORT: String(CONNECT_PORT),
++  HOST: "127.0.0.1",
++  DATABASE_URL: CONNECT_DATABASE_URL,
++  E302_OTP_SECRET: "e2e-otp-secret-for-local-testing-only-1234",
++  E302_ENCRYPTION_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
++  E302_ADMIN_TOKEN: ADMIN_TOKEN,
++  E302_ALLOW_MOCK: "false",
++  // The web app sends form posts in demo mode. The dev server itself runs
++  // on this machine, so allow the loopback origin the browser uses.
++  NODE_OPTIONS: "--trace-warnings",
++};
++
++function start(label, cmd, args, cwd, env) {
++  const child = spawn(cmd, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
++  const tag = `[${label}]`;
++  child.stdout.on("data", (d) => process.stdout.write(`${tag} ${d}`));
++  child.stderr.on("data", (d) => process.stdout.write(`${tag} ${d}`));
++  return child;
++}
++
++async function waitFor(url, label, timeoutMs = 60000) {
++  const deadline = Date.now() + timeoutMs;
++  let lastError = "";
++  while (Date.now() < deadline) {
++    try {
++      const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
++      if (res.ok) return;
++      lastError = `HTTP ${res.status}`;
++    } catch (e) {
++      lastError = String(e?.message ?? e);
++    }
++    await new Promise((r) => setTimeout(r, 500));
++  }
++  throw new Error(`${label} did not start: ${lastError}`);
++}
++
++async function json(url, init) {
++  const res = await fetch(url, init);
++  const body = await res.json().catch(() => ({}));
++  return { status: res.status, body };
++}
++
++const adminHeaders = { Authorization: `Bearer ${ADMIN_TOKEN}`, "Content-Type": "application/json" };
++
++let connect = null;
++let web = null;
++let browser = null;
++let prismaGenerated = false;
++
++try {
++  // 0) Create Connect's tables. This runs Connect's own migrations against
++  // the test Postgres, so an empty database works. Without it the first
++  // project create fails with P2021 (table does not exist).
++  const migrate = spawnSync(process.execPath, [
++    join(CONNECT_DIR, "node_modules/prisma/build/index.js"), "migrate", "deploy",
++    "--schema", join(CONNECT_DIR, "prisma/schema.prisma"),
++  ], { cwd: CONNECT_DIR, env: { ...process.env, DATABASE_URL: CONNECT_DATABASE_URL }, stdio: "inherit" });
++  if (migrate.status !== 0 || migrate.error) {
++    throw new Error(`Connect migrate deploy failed (status ${migrate.status}${migrate.error ? `, ${migrate.error.message}` : ""}). Is the e302-pg-test Postgres running on 127.0.0.1:5544?`);
++  }
++  console.log("Connect database migrated");
++
++  // 1) Start Connect.
++  connect = start("connect", process.execPath, ["--import", "tsx", "src/server.ts"], join(root, "..", "error302-connect"), connectEnv);
++  await waitFor(`${CONNECT_BASE}/v1/health`, "Connect");
++
++  // 2) Create the Mireli project and a restricted API key (otp scopes only).
++  const projRes = await json(`${CONNECT_BASE}/v1/projects`, {
++    method: "POST", headers: adminHeaders,
++    body: JSON.stringify({ name: "Mireli e2e", env: "TEST", dailyLimit: 100 }),
++  });
++  if (projRes.status !== 201) throw new Error(`Connect project create failed: ${projRes.status} ${JSON.stringify(projRes.body)}`);
++  const project = projRes.body.project;
++
++  const keyRes = await json(`${CONNECT_BASE}/v1/api-keys`, {
++    method: "POST", headers: adminHeaders,
++    body: JSON.stringify({ projectId: project.id, label: "Mireli e2e server", scopes: ["otp:request", "otp:verify"] }),
++  });
++  if (keyRes.status !== 201) throw new Error(`Connect API key create failed: ${keyRes.status} ${JSON.stringify(keyRes.body)}`);
++  const apiKey = keyRes.body.secret;
++  console.log(`Connect project ${project.id} ready`);
++
++  // 3) Pair a test gateway device (stands in for the physical phone) and wake it.
++  const pairRes = await json(`${CONNECT_BASE}/v1/gateways/pair`, {
++    method: "POST", headers: adminHeaders,
++    body: JSON.stringify({ projectId: project.id, deviceName: "e2e gateway (test phone stand-in)", dailyLimit: 100 }),
++  });
++  if (pairRes.status !== 201) throw new Error(`Gateway pair failed: ${pairRes.status} ${JSON.stringify(pairRes.body)}`);
++  const gwHeaders = { Authorization: `Bearer ${pairRes.body.deviceSecret}`, "Content-Type": "application/json" };
++
++  const hbRes = await json(`${CONNECT_BASE}/v1/gateways/heartbeat`, {
++    method: "POST", headers: gwHeaders,
++    body: JSON.stringify({ batteryLevel: 100, networkName: "e2e", simLabel: "Test SIM", appVersion: "e2e" }),
++  });
++  if (hbRes.status !== 200) throw new Error(`Gateway heartbeat failed: ${hbRes.status} ${JSON.stringify(hbRes.body)}`);
++  console.log("Test gateway paired and online");
++
++  // 4) Build the Mireli SQLite preview schema/db. Same adapter as
++  // preview-local.mjs: both Int[] serviceDays fields (Train + AirportShuttleSlot,
++  // global flag) and @db.Text. Keep the two scripts' adapters in sync.
++  const schema = readFileSync(POSTGRES_SCHEMA, "utf8")
++    .replace('provider = "postgresql"', 'provider = "sqlite"')
++    .replace('provider = "prisma-client-js"', 'provider = "prisma-client-js"\n  output = "../node_modules/.prisma/client"')
++    .replace(/serviceDays\s+Int\[\]\s+@default\(\[0, 1, 2, 3, 4, 5, 6\]\)/g, 'serviceDays Json @default("[0, 1, 2, 3, 4, 5, 6]")')
++    .replace(/\s+@db\.Text/g, "");
++  writeFileSync(join(localDir, "schema.prisma"), schema);
++
++  const webEnv = {
++    ...process.env,
++    NODE_ENV: "development",
++    MIRELI_DEMO_MODE: "true",
++    MPESA_MODE: "mock",
++    // Reset the test database every run so the test passenger is always "new"
++    // and the name step is reached (the db push below is idempotent).
++    DATABASE_URL: "file:./e2e.db",
++    SESSION_SECRET: randomBytes(48).toString("hex"),
++    DRIVER_AUTH_SECRET: randomBytes(48).toString("hex"),
++    MIRELI_LOCAL_PREVIEW_DIR: localDir,
++    E302_CONNECT_BASE_URL: CONNECT_BASE,
++    E302_API_KEY: apiKey,
++    TZ: "Africa/Nairobi",
++    // Same-origin posts from the dev browser must pass the origin check.
++    MIRELI_PUBLIC_ORIGIN: WEB_BASE,
++    // `.env.local` in this checkout holds only a Vercel OIDC token. The dev
++    // server loads it anyway, so name the vars it may set explicitly here
++    // (webEnv wins for our own keys because start() passes them in env).
++    VERCEL: "",
++  };
++
++  function runSync(label, entry, args) {
++    return new Promise((resolvePromise, reject) => {
++      const cmd = spawn(process.execPath, [join(root, entry), ...args], { cwd: root, env: webEnv, stdio: "inherit" });
++      cmd.on("exit", (code) => (code === 0 ? resolvePromise() : reject(new Error(`${label} exited ${code}`))));
++    });
++  }
++
++  await runSync("prisma generate", "node_modules/prisma/build/index.js", ["generate", "--schema", ".local-e2e/schema.prisma"]);
++  prismaGenerated = true;
++  await runSync("prisma db push", "node_modules/prisma/build/index.js", ["db", "push", "--schema", ".local-e2e/schema.prisma"]);
++  // Do NOT restore the PostgreSQL client here: the dev server started below
++  // must keep the SQLite client for the whole run. Restore happens in the
++  // finally block after both servers are stopped.
++
++  // 5) Start Mireli Web.
++  // Turbopack (not --webpack): the webpack dev build cannot bundle the
++  // instrumentation -> node:crypto import chain on this app.
++  web = start("web", process.execPath, ["node_modules/next/dist/bin/next", "dev", "--hostname", "127.0.0.1", "--port", String(WEB_PORT)], root, webEnv);
++  await waitFor(`${WEB_BASE}/`, "Mireli Web", 180000);
++  console.log("Mireli Web ready");
++
++  // 6) Browser: login page -> enter the number -> request code.
++  const { chromium } = await import("playwright-core").catch(async () => ({ chromium: null }));
++  let page = null;
++  const shot = async (name) => { try { await page.screenshot({ path: join(localDir, name), fullPage: true }); } catch {} };
++
++  if (chromium) {
++    // Headless shell build. Default: the ms-playwright cache under the current
++    // user's profile (no hardcoded username); override with E2E_CHROMIUM_PATH.
++    const cacheExe = join(process.env.LOCALAPPDATA || "", "ms-playwright", "chromium_headless_shell-1248", "chrome-headless-shell-win64", "chrome-headless-shell.exe");
++    const exe = process.env.E2E_CHROMIUM_PATH || (existsSync(cacheExe) ? cacheExe : undefined);
++    browser = await chromium.launch({ headless: true, ...(exe ? { executablePath: exe } : {}) });
++    page = await browser.newPage({ viewport: { width: 420, height: 900 } });
++    page.on("console", (m) => console.log(`[browser] ${m.type()}: ${m.text()}`));
++    page.on("pageerror", (e) => console.log(`[browser] pageerror: ${e.message}`));
++    await page.goto(`${WEB_BASE}/login`, { waitUntil: "domcontentloaded" });
++  } else {
++    console.log("playwright-core not installed locally; using HTTP calls only (browser step skipped)");
++  }
++
++  async function browserLogin() {
++    if (!page) return null;
++    if (/welcome|Mireli Passenger/i.test(await page.locator("body").innerText().catch(() => ""))) {
++      await page.getByRole("button", { name: /sign in/i }).first().click().catch(() => {});
++    }
++    const phoneBtn = page.getByRole("button", { name: /phone/i }).first();
++    if (await phoneBtn.isVisible().catch(() => false)) await phoneBtn.click().catch(() => {});
++    const input = page.locator("#login-identifier");
++    await input.waitFor({ state: "visible", timeout: 15000 });
++    await input.fill(PHONE_INPUT);
++    await shot("01-login-form.png");
++    await page.getByRole("button", { name: /send code/i }).click();
++    // Wait for the code step, not a fixed delay: the first request can take
++    // a few seconds while the dev server compiles the route.
++    await page.locator("#login-code").waitFor({ state: "visible", timeout: 30000 }).catch(() => {});
++    await shot("02-after-send-code.png");
++    const textNow = await page.locator("body").innerText().catch(() => "");
++    console.log(`[browser] after send-code page text tail: ${textNow.slice(-300).replace(/\s+/g, " ")}`);
++    return page;
++  }
++
++  await browserLogin();
++
++  // 7) Stand-in gateway: claim job, read the SMS body, report submitted.
++  // Poll briefly: the claim must not run before Connect has queued the job.
++  let jobs = [];
++  const claimDeadline = Date.now() + 30000;
++  while (Date.now() < claimDeadline) {
++    const claimRes = await json(`${CONNECT_BASE}/v1/gateways/jobs/claim`, {
++      method: "POST", headers: gwHeaders, body: JSON.stringify({ max: 5 }),
++    });
++    jobs = claimRes.body?.jobs ?? [];
++    if (jobs.length > 0) {
++      console.log(`Gateway claim: HTTP ${claimRes.status}`);
++      break;
++    }
++    await new Promise((r) => setTimeout(r, 1000));
++  }
++  if (jobs.length === 0) throw new Error("No queued SMS job for the gateway stand-in. Connect did not queue the OTP message.");
++  const job = jobs[0];
++  console.log(`Queued job -> ${job.to} (segments ${job.segments}): ${job.body}`);
++  const codeMatch = String(job.body).match(/\b\d{6}\b/);
++  if (!codeMatch) throw new Error(`SMS body has no 6-digit code: ${job.body}`);
++  const code = codeMatch[0];
++
++  const reportRes = await json(`${CONNECT_BASE}/v1/gateways/jobs/${job.id}/status`, {
++    method: "POST", headers: gwHeaders,
++    body: JSON.stringify({ claimToken: job.claimToken, outcome: "SUBMITTED", detail: "e2e stand-in: radio accepted (no real SMS sent)" }),
++  });
++  console.log(`Gateway report SUBMITTED: HTTP ${reportRes.status} status=${reportRes.body?.message?.status ?? "?"}`);
++
++  // 8) Browser: enter the code, submit, confirm we are signed in.
++  let browserOk = null;
++  if (page) {
++    const codeInput = page.locator("#login-code");
++    await codeInput.waitFor({ state: "visible", timeout: 15000 });
++    await codeInput.fill(code);
++    await shot("03-code-entered.png");
++    await page.getByRole("button", { name: /verify code/i }).click();
++    await page.waitForTimeout(2500);
++    const bodyText = await page.locator("body").innerText().catch(() => "");
++    console.log(`[browser] after verify URL=${page.url()}`);
++    console.log(`[browser] after verify text tail: ${bodyText.slice(-400).replace(/\s+/g, " ")}`);
++    await shot("04-after-verify.png");
++
++    const needsName = /finish setting up|add your name|your name/i.test(bodyText);
++    if (needsName) {
++      // The profile step re-presents the SAME code with the name. Mireli undoes
++      // the first verify (Connect verify is single-use) so this second
++      // presentation is the one clean verify; the code stays in the field.
++      await page.getByLabel(/your name/i).fill("E2E Test Rider").catch(() => {});
++      await shot("04b-profile-step.png");
++      await page.getByRole("button", { name: /finish setup/i }).click().catch(() => {});
++      await page.waitForTimeout(2500);
++      await shot("05-after-profile.png");
++      console.log(`[browser] after profile URL=${page.url()}`);
++    } else {
++      console.log("[browser] name step not reached on first verify");
++    }
++    const cookie = await page.context().cookies().then((c) => c.map((x) => x.name).join(",")).catch(() => "");
++    console.log(`[browser] cookies: ${cookie || "(none listed)"}`);
++    const onOtpStep = /check your phone|verification code/i.test(await page.locator("body").innerText().catch(() => ""));
++    browserOk = !onOtpStep && cookie.includes("mireli_session");
++    console.log(browserOk
++      ? "RESULT: browser login completed (left the OTP step, mireli_session cookie present)"
++      : "RESULT: browser did not complete login - check screenshots in .local-e2e/");
++  }
++
++  console.log("E2E DONE");
++  if (page && browserOk === false) {
++    throw new Error("Browser login did not complete; see screenshots in .local-e2e/");
++  }
++} finally {
++  try { await browser?.close(); } catch {}
++  try { connect?.kill("SIGTERM"); } catch {}
++  try { web?.kill("SIGTERM"); } catch {}
++  // Wait briefly for listeners to release ports and the Prisma engine DLL.
++  await new Promise((r) => setTimeout(r, 1500));
++  if (prismaGenerated) restorePrismaClient();
++}
+diff --git a/scripts/preview-local.mjs b/scripts/preview-local.mjs
+index 6aed728..adc5c99 100644
+--- a/scripts/preview-local.mjs
++++ b/scripts/preview-local.mjs
+@@ -16,11 +16,12 @@ const schema = readFileSync(join(root, "prisma/schema.prisma"), "utf8")
+   // SQLite does not support primitive list columns. JSON keeps the preview's
+   // runtime value an ordinary weekday array while production stays PostgreSQL Int[].
+   .replace(
+-    /serviceDays\s+Int\[\]\s+@default\(\[0, 1, 2, 3, 4, 5, 6\]\)/,
++    /serviceDays\s+Int\[\]\s+@default\(\[0, 1, 2, 3, 4, 5, 6\]\)/g,
+     'serviceDays Json @default("[0, 1, 2, 3, 4, 5, 6]")',
+-  );
+-if (/serviceDays\s+Int\[\]/.test(schema)) {
+-  throw new Error("The local SQLite preview could not adapt Train.serviceDays; update its schema adapter.");
++  )
++  .replace(/\s+@db\.Text/g, "");
++if (/serviceDays\s+Int\[\]/.test(schema) || /@db\.Text/.test(schema)) {
++  throw new Error("The local SQLite preview could not adapt a PostgreSQL-only field (serviceDays Int[] or @db.Text); update its schema adapter.");
+ }
+ writeFileSync(join(local, "schema.prisma"), schema);
+ const withSamples = process.argv.includes("--with-sample-data");
+diff --git a/src/app/api/auth/route.ts b/src/app/api/auth/route.ts
+index 766e64f..fd523ba 100755
+--- a/src/app/api/auth/route.ts
++++ b/src/app/api/auth/route.ts
+@@ -14,6 +14,7 @@ import { assertPassengerPiiEncryptionReady, decryptPassengerIdNumber, encryptPas
+ import {
+   consumePassengerChallenge,
+   requestPassengerChallenge,
++  undoPassengerVerify,
+   verifyPassengerChallenge,
+ } from "@/lib/passenger-auth";
+ 
+@@ -68,9 +69,13 @@ async function verifySignIn(body: Record<string, unknown>) {
+ 
+   // Keep the verified challenge pending while a first-time passenger supplies
+   // the name (and, for email sign-ups, the mobile number) required to create
+-  // their account. It is consumed in the account transaction below, so this
+-  // response alone cannot grant a session.
++  // their account. For Connect challenges, undo the verify so the code can be
++  // presented once more at the setup step (verify is single-use, never
++  // idempotent). Local challenges simply stay unconsumed. The challenge is
++  // consumed in the account transaction below, so this response alone cannot
++  // grant a session.
+   if (!existing && (!nameInput || (!phone && !phoneInput))) {
++    await undoPassengerVerify(challenge);
+     return NextResponse.json(
+       { needsName: true, needsPhone: !phone, identifier: contact },
+       { headers: NO_STORE },
+diff --git a/src/components/app/login-screen.tsx b/src/components/app/login-screen.tsx
+index a530ad7..a2074b8 100755
+--- a/src/components/app/login-screen.tsx
++++ b/src/components/app/login-screen.tsx
+@@ -11,6 +11,14 @@ import { cn } from "@/lib/utils";
+ 
+ type Step = "welcome" | "identifier" | "otp" | "profile";
+ type Mode = "signin" | "signup";
++type ContactMethod = "phone" | "email";
++
++function formatKePhone(value: string): string {
++  const digits = value.replace(/\D/g, "").slice(0, 10);
++  const m = digits.match(/^(\d{0,4})(\d{0,3})(\d{0,3})$/);
++  if (!m) return digits;
++  return [m[1], m[2], m[3]].filter(Boolean).join(" ");
++}
+ 
+ const primaryButton = "h-13 w-full rounded-full bg-[#69dfb4] text-base font-semibold text-[#102635] hover:bg-[#87eac6] focus-visible:ring-[#b3f6df]";
+ const field = "h-12 rounded-xl border-[#4e6b7e] bg-[#1e394b] text-base text-white placeholder:text-[#a9bfcc] focus-visible:ring-[#69dfb4]";
+@@ -19,6 +27,7 @@ const secondaryAction = "inline-flex min-h-11 items-center gap-2 rounded-md text
+ export function LoginScreen({ onDone }: { onDone: () => void }) {
+   const [step, setStep] = useState<Step>("welcome");
+   const [mode, setMode] = useState<Mode>("signin");
++  const [method, setMethod] = useState<ContactMethod>("phone");
+   const [identifier, setIdentifier] = useState("");
+   const [code, setCode] = useState("");
+   const [challengeId, setChallengeId] = useState("");
+@@ -28,6 +37,7 @@ export function LoginScreen({ onDone }: { onDone: () => void }) {
+   const [needsPhone, setNeedsPhone] = useState(false);
+   const [resendUntil, setResendUntil] = useState(0);
+   const [resendSeconds, setResendSeconds] = useState(0);
++  const [useEmailHint, setUseEmailHint] = useState(false);
+   const [error, setError] = useState("");
+   const [busy, setBusy] = useState(false);
+   const heading = useRef<HTMLHeadingElement>(null);
+@@ -68,8 +78,12 @@ export function LoginScreen({ onDone }: { onDone: () => void }) {
+     setStep(step === "identifier" ? "welcome" : "identifier");
+   }
+ 
+-  async function sendCode() {
+-    const contact = identifier.trim();
++  function sendCode() {
++    return sendCodeFor(identifier);
++  }
++
++  async function sendCodeFor(rawContact: string) {
++    const contact = rawContact.trim();
+     const emailOk = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contact);
+     const phoneOk = /^\+?[0-9][0-9\s-]{7,17}$/.test(contact);
+     if (!emailOk && !phoneOk) {
+@@ -80,8 +94,13 @@ export function LoginScreen({ onDone }: { onDone: () => void }) {
+     setBusy(true);
+     setError("");
+     try {
++      // Send the full international number. The +254 prefix is shown as a
++      // fixed chip, so the typed digits alone are not a complete number.
++      const payloadContact = !contact.includes("@") && !contact.trim().startsWith("+")
++        ? `+254${contact.replace(/\D/g, "").replace(/^254/, "").replace(/^0/, "")}`
++        : contact;
+       const result = await api<{ challengeId: string; cooldownSeconds: number; demoCode?: string; simulation?: boolean }>("/api/auth", {
+-        body: { step: "request", identifier: contact },
++        body: { step: "request", identifier: payloadContact },
+       });
+       setIdentifier(contact);
+       setChallengeId(result.challengeId);
+@@ -94,7 +113,12 @@ export function LoginScreen({ onDone }: { onDone: () => void }) {
+       setStep("otp");
+       if (step === "otp") requestAnimationFrame(() => codeInput.current?.focus({ preventScroll: true }));
+     } catch (cause) {
+-      setError(cause instanceof Error ? cause.message : "The code could not be sent. Try again.");
++      // Email fallback: if phone delivery is unavailable, offer email instead.
++      const message = cause instanceof Error ? cause.message : "The code could not be sent. Try again.";
++      setError(message);
++      if (method === "phone" && !contact.includes("@")) {
++        setUseEmailHint(true);
++      }
+     } finally {
+       setBusy(false);
+     }
+@@ -211,17 +235,41 @@ export function LoginScreen({ onDone }: { onDone: () => void }) {
+               </button>
+               <h1 ref={heading} tabIndex={-1} className="mt-2 text-3xl font-bold tracking-tight outline-none">{title}</h1>
+               <p className="mt-2 break-words text-sm leading-relaxed text-[#c1d1dc]">
+-                {step === "identifier" && "Enter your email or mobile number to get a verification code."}
++                {step === "identifier" && (method === "phone"
++                  ? "Enter your Kenyan mobile number. We will text you a six-digit code."
++                  : "Enter your email address. We will email you a six-digit code.")}
+                 {step === "otp" && <>Enter the six-digit code we sent to <strong className="font-semibold text-white">{identifier}</strong>.</>}
+                 {step === "profile" && (needsPhone ? "Add your name and mobile number for ride updates." : "Add your name for your ride bookings.")}
+               </p>
+ 
+               <form key={step} className="mt-6 space-y-4" onSubmit={submit} aria-busy={busy}>
+                 {step === "identifier" && (
+-                  <div className="space-y-2">
+-                    <label htmlFor="login-identifier" className="block text-sm font-medium">Email or mobile number</label>
+-                    <Input id="login-identifier" autoComplete="username" autoCapitalize="none" spellCheck={false} placeholder="you@example.com or 07XX XXX XXX" className={field} value={identifier} onChange={(event) => { setIdentifier(event.target.value); setError(""); }} disabled={busy} />
+-                  </div>
++                  <>
++                    <div className="grid grid-cols-2 gap-2" role="group" aria-label="Sign-in method">
++                      <Button type="button" onClick={() => { setMethod("phone"); setUseEmailHint(false); }} className={method === "phone" ? primaryButton : "h-11 w-full rounded-full bg-[#203d50] text-base font-semibold text-white hover:bg-[#2c4d61] focus-visible:ring-[#b3f6df]"} aria-pressed={method === "phone"}>
++                        Continue with phone
++                      </Button>
++                      <Button type="button" onClick={() => { setMethod("email"); setUseEmailHint(false); }} className={method === "email" ? primaryButton : "h-11 w-full rounded-full bg-[#203d50] text-base font-semibold text-white hover:bg-[#2c4d61] focus-visible:ring-[#b3f6df]"} aria-pressed={method === "email"}>
++                        Continue with email
++                      </Button>
++                    </div>
++                    <div className="space-y-2">
++                      <label htmlFor="login-identifier" className="block text-sm font-medium">{method === "phone" ? "Mobile number" : "Email address"}</label>
++                      {method === "phone" ? (
++                        <div className="flex gap-2">
++                          <span className={cn(field, "flex h-12 w-20 shrink-0 items-center justify-center text-sm text-[#c1d1dc]")} aria-hidden="true">+254</span>
++                          <Input id="login-identifier" type="tel" autoComplete="tel" autoCapitalize="none" spellCheck={false} placeholder="07XX XXX XXX" className={field} value={identifier} onChange={(event) => { setIdentifier(formatKePhone(event.target.value)); setError(""); }} disabled={busy} />
++                        </div>
++                      ) : (
++                        <Input id="login-identifier" type="email" autoComplete="username" autoCapitalize="none" spellCheck={false} placeholder="you@example.com" className={field} value={identifier} onChange={(event) => { setIdentifier(event.target.value); setError(""); }} disabled={busy} />
++                      )}
++                    </div>
++                    {useEmailHint && method === "phone" && (
++                      <button type="button" onClick={() => { setMethod("email"); setIdentifier(""); setUseEmailHint(false); setError(""); }} className={secondaryAction}>
++                        Phone code unavailable — use email instead
++                      </button>
++                    )}
++                  </>
+                 )}
+                 {step === "otp" && (
+                   <div className="space-y-2">
+diff --git a/src/lib/connect/sms-provider.ts b/src/lib/connect/sms-provider.ts
+new file mode 100644
+index 0000000..4879769
+--- /dev/null
++++ b/src/lib/connect/sms-provider.ts
+@@ -0,0 +1,97 @@
++import { DriverError } from "@/lib/driver/errors";
++
++/**
++ * Mireli's SMS transport: error302 Connect (our own gateway), never a public
++ * aggregator. The API key stays on the server. Public Mireli clients cannot
++ * call Connect directly, and generic SMS is disabled for this project.
++ */
++export function connectConfigured(): boolean {
++  return !!process.env.E302_CONNECT_BASE_URL?.trim() && !!process.env.E302_API_KEY?.trim();
++}
++
++export function connectNotConfiguredError(): DriverError {
++  return new DriverError(503, "SMS_NOT_CONFIGURED", "Phone verification is not configured yet.");
++}
++
++/** One POST helper. verify/consume distinguish 401 (bad code) from 503
++ *  (Connect down); request maps every failure to 503. */
++async function connectPost<T>(path: string, body: Record<string, unknown>): Promise<T> {
++  const base = process.env.E302_CONNECT_BASE_URL!.replace(/\/$/, "");
++  const response = await fetch(`${base}${path}`, {
++    method: "POST",
++    headers: {
++      Authorization: `Bearer ${process.env.E302_API_KEY}`,
++      "Content-Type": "application/json",
++      Accept: "application/json",
++    },
++    body: JSON.stringify(body),
++    signal: AbortSignal.timeout(10000),
++  });
++  const result = (await response.json().catch(() => null)) as T | null;
++  if (!response.ok || !result) {
++    const errCode = (result as { code?: string } | null)?.code;
++    // A bad/expired/already-used code is INVALID_CHALLENGE (bad code, not an
++    // outage). Any other failure (revoked key, 5xx, network) stays 503.
++    if (errCode === "INVALID_CHALLENGE") {
++      throw new DriverError(401, "INVALID_CHALLENGE", "The code is invalid or expired.");
++    }
++    throw new DriverError(503, "SMS_UNAVAILABLE", "The verification message could not be sent. Try again later.");
++  }
++  return result;
++}
++
++export type ConnectOtpRequest = {
++  ok: boolean;
++  challengeId: string;
++  expiresAt: string;
++  cooldownSeconds: number;
++  messageId: string;
++};
++
++export type ConnectOtpVerify = {
++  ok: boolean;
++  verified: boolean;
++  challengeId: string;
++  phone: string;
++  purpose: string;
++};
++
++/** Ask Connect to create a challenge and queue the SMS. The code never touches Mireli. */
++export async function connectRequestOtp(phone: string, purpose: string, appName: string): Promise<ConnectOtpRequest> {
++  return connectPost<ConnectOtpRequest>("/v1/otp/request", { phone, purpose, appName, locale: "en" });
++}
++
++/** Verify a code with Connect once. Returns the verified phone/purpose. */
++export async function connectVerifyOtp(challengeId: string, code: string, purpose?: string): Promise<ConnectOtpVerify> {
++  const result = await connectPost<ConnectOtpVerify>("/v1/otp/verify", {
++    challengeId, code, ...(purpose ? { purpose } : {}),
++  });
++  if (!result.verified) {
++    throw new DriverError(401, "INVALID_CHALLENGE", "The code is invalid or expired.");
++  }
++  return result;
++}
++
++/**
++ * Mark a verified challenge consumed so it cannot be replayed for a second
++ * account action. Explicit, not best-effort: if Connect cannot consume, the
++ * caller must fail closed (session creation is rolled back / not released).
++ */
++export async function connectConsumeOtp(challengeId: string): Promise<void> {
++  await connectPost("/v1/otp/consume", { challengeId });
++}
++
++/**
++ * Undo a verify whose account action did not finish (e.g. first-time setup
++ * still needs a name). Returns the challenge to PENDING so the same code can
++ * be presented once more at the setup step. Best-effort: if undo fails the
++ * challenge expires unused rather than being reusable.
++ */
++export async function connectUndoVerifyOtp(challengeId: string): Promise<void> {
++  await connectPost("/v1/otp/undo-verify", { challengeId }).catch(() => undefined);
++}
++
++/** Best-effort cancel of a queued code (e.g. when delivery setup failed). */
++export async function connectCancelOtp(challengeId: string): Promise<void> {
++  await connectPost("/v1/otp/cancel", { challengeId }).catch(() => undefined);
++}
+diff --git a/src/lib/driver/auth.ts b/src/lib/driver/auth.ts
+index 92e3dcd..4acf79e 100644
+--- a/src/lib/driver/auth.ts
++++ b/src/lib/driver/auth.ts
+@@ -2,8 +2,15 @@ import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from
+ import { db } from "@/lib/db";
+ import { isLocalDemoEnabled } from "@/lib/runtime-mode";
+ import { DriverError, text } from "./errors";
+-import {driverPhoneSignInConfigured,driverRegistrationConfigured} from "./readiness";
+-import {emailAddress,emailSignInConfigured,sendEmailCode} from "./email";
++import { driverPhoneSignInConfigured, driverRegistrationConfigured } from "./readiness";
++import { emailAddress, emailSignInConfigured, sendEmailCode } from "./email";
++import {
++  connectCancelOtp,
++  connectConfigured,
++  connectConsumeOtp,
++  connectRequestOtp,
++  connectVerifyOtp,
++} from "@/lib/connect/sms-provider";
+ 
+ export const hashToken = (value: string) => createHash("sha256").update(value).digest("hex");
+ function secret() {
+@@ -28,34 +35,36 @@ export function matchesChallenge(id: string, code: string, expected: string): bo
+ async function limit(scope: string, max: number, windowMs: number) {
+   const now = Date.now();
+   const key = createHmac("sha256", secret()).update(`${scope}:${Math.floor(now / windowMs)}`).digest("hex");
+-  const row = await db.driverRateLimit.upsert({where: {key}, create: {key, expiresAt: new Date(now + windowMs)}, update: {count: {increment: 1}}});
++  const row = await db.driverRateLimit.upsert({ where: { key }, create: { key, expiresAt: new Date(now + windowMs) }, update: { count: { increment: 1 } } });
+   if (row.count > max) throw new DriverError(429, "RATE_LIMITED", "Please wait before trying again.");
+ }
+ export async function requestChallenge(phoneInput: unknown) {
+   const phone = phoneNumber(phoneInput);
+-  const demo = isLocalDemoEnabled();
+-  if(!driverPhoneSignInConfigured())
++  // A configured Connect always wins, even on a local demo server.
++  const demo = isLocalDemoEnabled() && !connectConfigured();
++  if (!driverPhoneSignInConfigured())
+     throw new DriverError(503, "SMS_NOT_CONFIGURED", "Driver sign-in is temporarily unavailable.");
+   await limit(`send:${phone}`, 1, 60000);
+   await limit(`daily:${phone}`, 12, 86400000);
+   await limit("send-global", 200, 60000);
+-  await limit("send-global-day",200,86400000);
+-  const id = randomBytes(24).toString("hex");
+-  const code = randomInt(100000, 1000000).toString();
+-  const challenge = await db.driverAuthChallenge.create({data: {id, phone, codeHash: challengeHash(id, code), expiresAt: new Date(Date.now() + 300000)}});
++  await limit("send-global-day", 200, 86400000);
++
++  // Phone codes live in error302 Connect. Mireli never sees the code.
+   if (!demo) {
+-    const form = new URLSearchParams({username: process.env.AT_USERNAME!, to: phone, message: `Your Mireli Driver sign-in code is ${code}. It expires in 5 minutes. Do not share it.`});
+-    if (process.env.AT_SENDER_ID) form.set("from", process.env.AT_SENDER_ID);
++    let remote: Awaited<ReturnType<typeof connectRequestOtp>>;
+     try {
+-      const response = await fetch("https://api.africastalking.com/version1/messaging", {method: "POST", headers: {apiKey: process.env.AT_API_KEY!, Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded"}, body: form, signal: AbortSignal.timeout(10000)});
+-      const result = await response.json();
+-      if (!response.ok || !result.SMSMessageData?.Recipients?.some((r: {statusCode: number}) => r.statusCode === 101)) throw new Error("SMS unavailable");
+-    } catch {
+-      await db.driverAuthChallenge.update({where: {id}, data: {consumedAt: new Date()}});
++      remote = await connectRequestOtp(phone, "login", "Mireli Driver");
++    } catch (error) {
++      if (error instanceof DriverError) throw error;
+       throw new DriverError(503, "SMS_UNAVAILABLE", "The verification message could not be sent. Try again later.");
+     }
++    return { challengeId: remote.challengeId, expiresAt: new Date(remote.expiresAt), cooldownSeconds: remote.cooldownSeconds ?? 60 };
+   }
+-  return {challengeId: challenge.id, expiresAt: challenge.expiresAt, cooldownSeconds: 60, ...(demo ? {demoCode: code, simulation: true} : {})};
++
++  const id = randomBytes(24).toString("hex");
++  const code = randomInt(100000, 1000000).toString();
++  const challenge = await db.driverAuthChallenge.create({ data: { id, phone, codeHash: challengeHash(id, code), expiresAt: new Date(Date.now() + 300000) } });
++  return { challengeId: challenge.id, expiresAt: challenge.expiresAt, cooldownSeconds: 60, demoCode: code, simulation: true };
+ }
+ export async function requestEmailChallenge(emailInput: unknown, intent?: unknown) {
+   const channel = intent === undefined ? "email" : intent === "sign_in" ? "driver_sign_in" :
+@@ -64,59 +73,98 @@ export async function requestEmailChallenge(emailInput: unknown, intent?: unknow
+   if (channel === "driver_register" && !driverRegistrationConfigured()) {
+     throw new DriverError(503, "REGISTRATION_PAUSED", "New driver applications are paused.");
+   }
+-  const email=emailAddress(emailInput),demo=isLocalDemoEnabled();
+-  if(!demo && !emailSignInConfigured())throw new DriverError(503,"EMAIL_NOT_CONFIGURED","Email sign-in is not connected yet.");
+-  await limit(`email-send:${email}`,1,60000);
+-  await limit(`email-daily:${email}`,12,86400000);
+-  await limit("email-global-day",200,86400000);
+-  const id=randomBytes(24).toString("hex"),code=randomInt(100000,1000000).toString();
+-  const challenge=await db.driverAuthChallenge.create({data:{id,email,channel,codeHash:challengeHash(id,code),expiresAt:new Date(Date.now()+300000)}});
+-  if(!demo)try{await sendEmailCode(email,code);}catch(error){
+-    await db.driverAuthChallenge.update({where:{id},data:{consumedAt:new Date()}});throw error;
++  const email = emailAddress(emailInput), demo = isLocalDemoEnabled();
++  if (!demo && !emailSignInConfigured()) throw new DriverError(503, "EMAIL_NOT_CONFIGURED", "Email sign-in is not connected yet.");
++  await limit(`email-send:${email}`, 1, 60000);
++  await limit(`email-daily:${email}`, 12, 86400000);
++  await limit("email-global-day", 200, 86400000);
++  const id = randomBytes(24).toString("hex"), code = randomInt(100000, 1000000).toString();
++  const challenge = await db.driverAuthChallenge.create({ data: { id, email, channel, codeHash: challengeHash(id, code), expiresAt: new Date(Date.now() + 300000) } });
++  if (!demo) try { await sendEmailCode(email, code); } catch (error) {
++    await db.driverAuthChallenge.update({ where: { id }, data: { consumedAt: new Date() } }); throw error;
+   }
+-  return {challengeId:challenge.id,expiresAt:challenge.expiresAt,cooldownSeconds:60,channel:"email",...(demo?{demoCode:code,simulation:true}:{})};
++  return { challengeId: challenge.id, expiresAt: challenge.expiresAt, cooldownSeconds: 60, channel: "email", ...(demo ? { demoCode: code, simulation: true } : {}) };
+ }
+ export async function verifyChallenge(input: Record<string, unknown>) {
+   const id = text(input.challengeId, "Challenge", 20, 100);
+   const code = text(input.code, "Code", 6, 6);
+   const deviceId = text(input.deviceId, "Device", 10, 100);
+   await limit(`verify:${id}`, 6, 300000);
+-  const challenge = await db.driverAuthChallenge.findUnique({where: {id}});
+   const denied = () => new DriverError(401, "INVALID_CHALLENGE", "The code is invalid or expired.");
+-  // Passenger sign-in uses the same storage table with a separate channel.
+-  // Never allow a passenger OTP to create or authenticate a driver session.
+-  if (!challenge || !["sms", "email", "driver_sign_in", "driver_register"].includes(challenge.channel) || challenge.consumedAt || challenge.expiresAt <= new Date() || challenge.attempts >= 5) throw denied();
+-  const attempted = await db.driverAuthChallenge.updateMany({where: {id, consumedAt: null, attempts: {lt: 5}, expiresAt: {gt: new Date()}}, data: {attempts: {increment: 1}}});
+-  if (attempted.count !== 1 || !/^\d{6}$/.test(code) || !matchesChallenge(id, code, challenge.codeHash)) throw denied();
++  if (!/^\d{6}$/.test(code)) throw denied();
++
++  // Remote (Connect) phone challenges are not stored in Mireli's table.
++  const local = await db.driverAuthChallenge.findUnique({ where: { id } });
++  let verifiedPhone: string | null = null;
++  let verifiedEmail: string | null = null;
++  let isRemote = false;
++
++  if (!local && (!isLocalDemoEnabled() || connectConfigured())) {
++    try {
++      const verified = await connectVerifyOtp(id, code, "login");
++      verifiedPhone = phoneNumber(verified.phone);
++      isRemote = true;
++    } catch (error) {
++      if (error instanceof DriverError && error.status === 503) throw error;
++      throw denied();
++    }
++  } else {
++    const challenge = local;
++    // Passenger sign-in uses the same storage table with a separate channel.
++    // Never allow a passenger OTP to create or authenticate a driver session.
++    if (!challenge || !["sms", "email", "driver_sign_in", "driver_register"].includes(challenge.channel) || challenge.consumedAt || challenge.expiresAt <= new Date() || challenge.attempts >= 5) throw denied();
++    const attempted = await db.driverAuthChallenge.updateMany({ where: { id, consumedAt: null, attempts: { lt: 5 }, expiresAt: { gt: new Date() } }, data: { attempts: { increment: 1 } } });
++    if (attempted.count !== 1 || !matchesChallenge(id, code, challenge.codeHash)) throw denied();
++    verifiedPhone = challenge.phone;
++    verifiedEmail = challenge.channel === "sms" ? null : challenge.email;
++  }
++
+   const token = randomBytes(32).toString("base64url");
+   const lifetimeHours = input.rememberDevice === true ? 14 * 24 : 12;
+   const expiresAt = new Date(Date.now() + lifetimeHours * 3600000);
+   const driver = await db.$transaction(async tx => {
+-    const email = challenge.channel === "sms" ? null : challenge.email;
+-    if(!email && !challenge.phone)throw denied();
+-    const existing=await tx.driver.findUnique({where:email?{email}:{phone:challenge.phone!}});
+-    if (!existing && challenge.channel === "driver_sign_in") {
++    const email = verifiedEmail;
++    const phone = verifiedPhone;
++    if (!email && !phone) throw denied();
++    const existing = await tx.driver.findUnique({ where: email ? { email } : { phone: phone! } });
++    const isSignInIntent = local ? local.channel === "driver_sign_in" : false;
++    if (!existing && isSignInIntent) {
+       throw new DriverError(404, "DRIVER_ACCOUNT_REQUIRED", "No driver account for this email. Choose Register to start an application.");
+     }
+     // Recruiting may be paused while current drivers still sign in. Do not create a
+     // new driver/application unless the independently guarded intake is open.
+-    if(!existing&&!driverRegistrationConfigured())throw new DriverError(503,"REGISTRATION_PAUSED","Your code is valid. New driver applications are not open yet. Contact Mireli support.");
+-    const consumed = await tx.driverAuthChallenge.updateMany({where: {id, consumedAt: null, expiresAt: {gt: new Date()}}, data: {consumedAt: new Date()}});
+-    if (consumed.count !== 1) throw denied();
++    // A verified phone code must never bypass driver onboarding/approval.
++    if (!existing && !driverRegistrationConfigured()) throw new DriverError(503, "REGISTRATION_PAUSED", "Your code is valid. New driver applications are not open yet. Contact Mireli support.");
++    if (!isRemote) {
++      const consumed = await tx.driverAuthChallenge.updateMany({ where: { id, consumedAt: null, expiresAt: { gt: new Date() } }, data: { consumedAt: new Date() } });
++      if (consumed.count !== 1) throw denied();
++    }
+     const record = existing
+-      ? await tx.driver.update({where:{id:existing.id},data:email?{emailVerifiedAt:new Date()}:{}})
+-      : await tx.driver.create({data:{phone:email?null:challenge.phone,email,emailVerifiedAt:email?new Date():null,mpesaNumber:email?"":challenge.phone!,name:"New applicant",plate:"",cabType:"",capacity:1,status:"applicant"}});
+-    await tx.driverApplication.upsert({where: {driverId: record.id}, update: {}, create: {driverId: record.id}});
+-    await tx.driverSession.updateMany({where: {driverId: record.id, deviceId, revokedAt: null}, data: {revokedAt: new Date()}});
+-    await tx.driverSession.create({data: {driverId: record.id, deviceId, tokenHash: hashToken(token), expiresAt}});
++      ? await tx.driver.update({ where: { id: existing.id }, data: email ? { emailVerifiedAt: new Date() } : {} })
++      : await tx.driver.create({ data: { phone: email ? null : phone, email, emailVerifiedAt: email ? new Date() : null, mpesaNumber: email ? "" : phone!, name: "New applicant", plate: "", cabType: "", capacity: 1, status: "applicant" } });
++    await tx.driverApplication.upsert({ where: { driverId: record.id }, update: {}, create: { driverId: record.id } });
++    await tx.driverSession.updateMany({ where: { driverId: record.id, deviceId, revokedAt: null }, data: { revokedAt: new Date() } });
++    await tx.driverSession.create({ data: { driverId: record.id, deviceId, tokenHash: hashToken(token), expiresAt } });
+     return record;
+   });
+-  return {token, expiresAt, driver: {id: driver.id, name: driver.name, phone: driver.phone,email:driver.email}, simulation: isLocalDemoEnabled()};
++  if (isRemote) {
++    // Consume explicitly, outside the local transaction (Connect is remote).
++    // If consume fails, revoke the session just created so no token is handed
++    // out against a still-replayable code.
++    try {
++      await connectConsumeOtp(id);
++    } catch (error) {
++      await db.driverSession.updateMany({ where: { tokenHash: hashToken(token), revokedAt: null }, data: { revokedAt: new Date() } }).catch(() => undefined);
++      throw error instanceof DriverError ? error : new DriverError(503, "SMS_UNAVAILABLE", "The verification message could not be secured. Try again later.");
++    }
++  }
++  return { token, expiresAt, driver: { id: driver.id, name: driver.name, phone: driver.phone, email: driver.email }, simulation: isLocalDemoEnabled() && !connectConfigured() };
+ }
+ export async function requireDriver(req: Request) {
+   const bearer = req.headers.get("authorization") || "";
+   if (!/^Bearer [A-Za-z0-9_-]{43}$/.test(bearer)) throw new DriverError(401, "UNAUTHENTICATED", "Sign in to continue.");
+-  const session = await db.driverSession.findUnique({where: {tokenHash: hashToken(bearer.slice(7))}, include: {driver: true}});
++  const session = await db.driverSession.findUnique({ where: { tokenHash: hashToken(bearer.slice(7)) }, include: { driver: true } });
+   if (!session || session.revokedAt || session.expiresAt <= new Date()) throw new DriverError(401, "SESSION_EXPIRED", "Your session has expired. Sign in again.");
+   return session;
+ }
++export { connectCancelOtp };
+diff --git a/src/lib/driver/readiness.ts b/src/lib/driver/readiness.ts
+index e14097d..611c3ba 100644
+--- a/src/lib/driver/readiness.ts
++++ b/src/lib/driver/readiness.ts
+@@ -22,7 +22,7 @@ export function securePolicyUrl(value: string | undefined): boolean {
+ export function driverPhoneSignInConfigured(): boolean {
+   if (isLocalDemoEnabled()) return true;
+   return (process.env.DRIVER_AUTH_SECRET?.length ?? 0) >= 32 &&
+-    !!process.env.AT_USERNAME && !!process.env.AT_API_KEY;
++    !!process.env.E302_CONNECT_BASE_URL && !!process.env.E302_API_KEY;
+ }
+ 
+ /** Configuration readiness is not proof of provider delivery or operational approval. */
+diff --git a/src/lib/passenger-auth.ts b/src/lib/passenger-auth.ts
+index 453a337..98db2de 100644
+--- a/src/lib/passenger-auth.ts
++++ b/src/lib/passenger-auth.ts
+@@ -5,6 +5,15 @@ import { DriverError, text } from "@/lib/driver/errors";
+ import { emailAddress, emailSignInConfigured } from "@/lib/driver/email";
+ import { mireliCodeBlock, mireliEmailHeader, mireliEmailShell, mireliSupportLine } from "@/lib/emails/brand";
+ import { isLocalDemoEnabled } from "@/lib/runtime-mode";
++import {
++  connectCancelOtp,
++  connectConfigured,
++  connectConsumeOtp,
++  connectNotConfiguredError,
++  connectRequestOtp,
++  connectUndoVerifyOtp,
++  connectVerifyOtp,
++} from "@/lib/connect/sms-provider";
+ 
+ type PassengerChallengeChannel = "passenger_sms" | "passenger_email";
+ 
+@@ -75,33 +84,14 @@ function ensureDeliveryConfigured(channel: PassengerChallengeChannel) {
+   if (isLocalDemoEnabled()) return;
+   // `secret` also checks the shared OTP signing key used by the driver platform.
+   secret();
+-  if (channel === "passenger_sms" && (!process.env.AT_USERNAME?.trim() || !process.env.AT_API_KEY?.trim())) {
+-    throw new DriverError(503, "SMS_NOT_CONFIGURED", "Passenger text verification is not configured yet.");
++  if (channel === "passenger_sms" && !connectConfigured()) {
++    throw connectNotConfiguredError();
+   }
+   if (channel === "passenger_email" && !emailSignInConfigured()) {
+     throw new DriverError(503, "EMAIL_NOT_CONFIGURED", "Passenger email verification is not configured yet.");
+   }
+ }
+ 
+-async function sendSms(phone: string, code: string) {
+-  const form = new URLSearchParams({
+-    username: process.env.AT_USERNAME!,
+-    to: phone,
+-    message: `Your Mi-Reli account verification code is ${code}. It expires in 5 minutes. Do not share it.`,
+-  });
+-  if (process.env.AT_SENDER_ID) form.set("from", process.env.AT_SENDER_ID);
+-  const response = await fetch("https://api.africastalking.com/version1/messaging", {
+-    method: "POST",
+-    headers: { apiKey: process.env.AT_API_KEY!, Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
+-    body: form,
+-    signal: AbortSignal.timeout(10000),
+-  });
+-  const result = await response.json().catch(() => null);
+-  if (!response.ok || !result?.SMSMessageData?.Recipients?.some((recipient: { statusCode: number }) => recipient.statusCode === 101)) {
+-    throw new Error("SMS delivery failed");
+-  }
+-}
+-
+ async function sendEmail(email: string, code: string) {
+   const supportEmail = process.env.MIRELI_SUPPORT_EMAIL?.trim() || "mirelisgr001@gmail.com";
+   const response = await fetch("https://api.brevo.com/v3/smtp/email", {
+@@ -137,6 +127,33 @@ export async function requestPassengerChallenge(contactInput: unknown) {
+   await limit("request-global", 200, 60000);
+   await limit("request-global-day", 2000, 86400000);
+ 
++  // Phone codes now live in error302 Connect. Mireli never sees the code and
++  // never returns a simulation code outside explicit local demo mode.
++  if (contact.phone) {
++    // A configured Connect always wins, even on a local demo server. Local demo
++    // codes are only for a checkout with no Connect key at all.
++    if (isLocalDemoEnabled() && !connectConfigured()) {
++      const id = randomBytes(24).toString("hex");
++      const code = randomInt(100000, 1000000).toString();
++      const challenge = await db.driverAuthChallenge.create({
++        data: { id, phone: contact.phone, email: null, channel: contact.channel, codeHash: challengeHash(id, code), expiresAt: new Date(Date.now() + 300000) },
++      });
++      return {
++        challengeId: challenge.id,
++        expiresAt: challenge.expiresAt,
++        cooldownSeconds: 60,
++        demoCode: code,
++        simulation: true,
++      };
++    }
++    const remote = await connectRequestOtp(contact.phone, "login", "Mireli");
++    return {
++      challengeId: remote.challengeId,
++      expiresAt: new Date(remote.expiresAt),
++      cooldownSeconds: remote.cooldownSeconds ?? 60,
++    };
++  }
++
+   const id = randomBytes(24).toString("hex");
+   const code = randomInt(100000, 1000000).toString();
+   const expiresAt = new Date(Date.now() + 300000);
+@@ -146,8 +163,7 @@ export async function requestPassengerChallenge(contactInput: unknown) {
+ 
+   if (!isLocalDemoEnabled()) {
+     try {
+-      if (contact.phone) await sendSms(contact.phone, code);
+-      else await sendEmail(contact.email!, code);
++      await sendEmail(contact.email!, code);
+     } catch {
+       await db.driverAuthChallenge.updateMany({ where: { id, consumedAt: null }, data: { consumedAt: new Date() } });
+       throw new DriverError(503, "VERIFICATION_UNAVAILABLE", "The verification code could not be sent. Try again later.");
+@@ -169,23 +185,61 @@ export async function verifyPassengerChallenge(challengeIdInput: unknown, codeIn
+   if (!/^[a-f0-9]{48}$/.test(id) || !/^\d{6}$/.test(code)) throw denied();
+ 
+   await limit(`verify:${id}`, 6, 300000);
+-  const challenge = await db.driverAuthChallenge.findUnique({ where: { id } });
+-  if (!challenge || !["passenger_sms", "passenger_email"].includes(challenge.channel) || challenge.consumedAt || challenge.expiresAt <= new Date() || challenge.attempts >= 5) {
+-    throw denied();
++
++  // A local row proves an email/demo challenge: check it locally first so
++  // expired or locked local challenges are never bypassed remotely.
++  const local = await db.driverAuthChallenge.findUnique({ where: { id } });
++  if (local) {
++    if (!["passenger_sms", "passenger_email"].includes(local.channel) || local.consumedAt || local.expiresAt <= new Date() || local.attempts >= 5) {
++      throw denied();
++    }
++    const attempted = await db.driverAuthChallenge.updateMany({
++      where: { id, channel: local.channel, consumedAt: null, attempts: { lt: 5 }, expiresAt: { gt: new Date() } },
++      data: { attempts: { increment: 1 } },
++    });
++    if (attempted.count !== 1 || !matchesChallenge(id, code, local.codeHash)) throw denied();
++    if ((local.channel === "passenger_sms" && !local.phone) || (local.channel === "passenger_email" && !local.email)) throw denied();
++    return { id, channel: local.channel as PassengerChallengeChannel, phone: local.phone, email: local.email };
+   }
+-  const attempted = await db.driverAuthChallenge.updateMany({
+-    where: { id, channel: challenge.channel, consumedAt: null, attempts: { lt: 5 }, expiresAt: { gt: new Date() } },
+-    data: { attempts: { increment: 1 } },
+-  });
+-  if (attempted.count !== 1 || !matchesChallenge(id, code, challenge.codeHash)) throw denied();
+-  if ((challenge.channel === "passenger_sms" && !challenge.phone) || (challenge.channel === "passenger_email" && !challenge.email)) throw denied();
+-  return { id, channel: challenge.channel as PassengerChallengeChannel, phone: challenge.phone, email: challenge.email };
++
++  // Remote (Connect) phone challenges are not stored in Mireli's table.
++  if (!isLocalDemoEnabled() || connectConfigured()) {
++    const verified = await connectVerifyOtp(id, code, "login");
++    const phone = normalizePhone(verified.phone) ?? verified.phone;
++    return { id, channel: "passenger_sms", phone, email: null };
++  }
++  throw denied();
+ }
+ 
+ export async function consumePassengerChallenge(tx: Prisma.TransactionClient, challenge: VerifiedPassengerChallenge) {
++  // Remote challenges: consume in Connect so the code cannot be replayed.
++  const local = await tx.driverAuthChallenge.findUnique({ where: { id: challenge.id } }).catch(() => null);
++  if (!local) {
++    if (challenge.channel === "passenger_sms") {
++      await connectConsumeOtp(challenge.id);
++      return;
++    }
++    throw new DriverError(401, "INVALID_CHALLENGE", "The code is invalid or expired.");
++  }
+   const consumed = await tx.driverAuthChallenge.updateMany({
+     where: { id: challenge.id, channel: challenge.channel, consumedAt: null, expiresAt: { gt: new Date() } },
+     data: { consumedAt: new Date() },
+   });
+   if (consumed.count !== 1) throw new DriverError(401, "INVALID_CHALLENGE", "The code is invalid or expired.");
+ }
++
++/** Undo a remote verify whose account action did not finish (setup still
++ *  needs a name/phone). Returns the challenge to PENDING for one clean
++ *  re-presentation at the setup step. No-op for local challenges: they stay
++ *  unconsumed until the account transaction consumes them. */
++export async function undoPassengerVerify(challenge: VerifiedPassengerChallenge): Promise<void> {
++  if (challenge.channel !== "passenger_sms") return;
++  const local = await db.driverAuthChallenge.findUnique({ where: { id: challenge.id } }).catch(() => null);
++  if (local) return;
++  await connectUndoVerifyOtp(challenge.id);
++}
++
++/** Cancel a queued remote challenge (best effort). */
++export async function cancelPassengerChallenge(challengeId: string): Promise<void> {
++  await connectCancelOtp(challengeId);
++}
+diff --git a/tests/driver-auth-connect.test.ts b/tests/driver-auth-connect.test.ts
+new file mode 100644
+index 0000000..b7bd599
+--- /dev/null
++++ b/tests/driver-auth-connect.test.ts
+@@ -0,0 +1,120 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const mocks = vi.hoisted(() => ({
++  rateUpsert: vi.fn(),
++  challengeFindUnique: vi.fn(),
++  driverFindUnique: vi.fn(),
++  driverCreate: vi.fn(),
++  driverUpdate: vi.fn(),
++  driverApplicationUpsert: vi.fn(),
++  driverSessionRevoke: vi.fn(),
++  driverSessionCreate: vi.fn(),
++  driverSessionUpdateMany: vi.fn(),
++  fetch: vi.fn(),
++}));
++
++vi.mock("@/lib/db", () => {
++  const db = {
++    driverRateLimit: { upsert: mocks.rateUpsert },
++    driverAuthChallenge: {
++      create: vi.fn(),
++      findUnique: mocks.challengeFindUnique,
++      update: vi.fn(),
++      updateMany: vi.fn(),
++    },
++    driver: {
++      findUnique: mocks.driverFindUnique,
++      create: mocks.driverCreate,
++      update: mocks.driverUpdate,
++    },
++    driverApplication: { upsert: mocks.driverApplicationUpsert },
++    driverSession: {
++      updateMany: mocks.driverSessionUpdateMany,
++      create: mocks.driverSessionCreate,
++    },
++  };
++  return { db: { ...db, $transaction: async (run: (tx: typeof db) => unknown) => run(db) } };
++});
++
++import { verifyChallenge } from "@/lib/driver/auth";
++
++const phone = "+254712345678";
++const challengeId = "c".repeat(48);
++const driver = { id: "driver-1", name: "Existing Driver", phone, email: null };
++
++function setConnectFetch(consumeOk: boolean) {
++  mocks.fetch.mockImplementation(async (url: string) => {
++    const u = String(url);
++    if (u.endsWith("/v1/otp/verify")) {
++      return {
++        ok: true,
++        json: async () => ({ ok: true, verified: true, challengeId, phone, purpose: "login" }),
++      };
++    }
++    if (u.endsWith("/v1/otp/consume")) {
++      return consumeOk
++        ? { ok: true, json: async () => ({ ok: true }) }
++        : { ok: false, json: async () => ({ error: "Connect unavailable", code: "INTERNAL" }) };
++    }
++    return { ok: false, json: async () => ({}) };
++  });
++}
++
++beforeEach(() => {
++  vi.clearAllMocks();
++  vi.stubEnv("NODE_ENV", "production");
++  vi.stubEnv("MIRELI_DEMO_MODE", "false");
++  vi.stubEnv("VERCEL", "1");
++  vi.stubEnv("DRIVER_AUTH_SECRET", "a".repeat(48));
++  vi.stubEnv("E302_CONNECT_BASE_URL", "https://connect.example.test");
++  vi.stubEnv("E302_API_KEY", "e302_live_test");
++  mocks.rateUpsert.mockResolvedValue({ count: 1 });
++  mocks.challengeFindUnique.mockResolvedValue(null);
++  mocks.driverFindUnique.mockResolvedValue(driver);
++  mocks.driverUpdate.mockResolvedValue(driver);
++  mocks.driverCreate.mockResolvedValue(driver);
++  mocks.driverApplicationUpsert.mockResolvedValue({ driverId: driver.id });
++  mocks.driverSessionRevoke.mockResolvedValue({ count: 0 });
++  mocks.driverSessionCreate.mockResolvedValue({ id: "session-1" });
++  mocks.driverSessionUpdateMany.mockResolvedValue({ count: 1 });
++  vi.stubGlobal("fetch", mocks.fetch);
++});
++
++afterEach(() => {
++  vi.unstubAllEnvs();
++  vi.unstubAllGlobals();
++});
++
++describe("driver Connect sign-in consume", () => {
++  it("revokes the session it just created when Connect consume fails", async () => {
++    setConnectFetch(false);
++
++    await expect(
++      verifyChallenge({ challengeId, code: "123456", deviceId: "device-12345" }),
++    ).rejects.toMatchObject({ status: 503, code: "SMS_UNAVAILABLE" });
++
++    // A session row was created inside the transaction against the live token.
++    expect(mocks.driverSessionCreate).toHaveBeenCalledTimes(1);
++    const createdHash = mocks.driverSessionCreate.mock.calls[0][0].data.tokenHash as string;
++    expect(createdHash).toMatch(/^[a-f0-9]{64}$/);
++
++    // The same token hash must then be revoked so no usable token leaks.
++    expect(mocks.driverSessionUpdateMany).toHaveBeenCalledWith({
++      where: { tokenHash: createdHash, revokedAt: null },
++      data: { revokedAt: expect.any(Date) },
++    });
++  });
++
++  it("returns a usable token when Connect consume succeeds", async () => {
++    setConnectFetch(true);
++
++    const result = await verifyChallenge({ challengeId, code: "123456", deviceId: "device-12345" });
++
++    expect(result.token).toHaveLength(43);
++    const createdHash = mocks.driverSessionCreate.mock.calls[0][0].data.tokenHash as string;
++    const revokeByHash = mocks.driverSessionUpdateMany.mock.calls.filter(
++      (call: unknown[]) => (call[0] as { where?: { tokenHash?: string } }).where?.tokenHash === createdHash,
++    );
++    expect(revokeByHash).toHaveLength(0);
++  });
++});
+diff --git a/tests/http-security.test.ts b/tests/http-security.test.ts
+index 7547e00..ac60ad4 100644
+--- a/tests/http-security.test.ts
++++ b/tests/http-security.test.ts
+@@ -71,14 +71,14 @@ describe("untrusted driver API requests do not reach a database",()=>{
+   });
+   it("keeps existing-driver sign-in independent from paused new-driver intake",()=>{
+     vi.stubEnv("NODE_ENV","production");vi.stubEnv("MIRELI_DEMO_MODE","false");
+-    vi.stubEnv("DRIVER_AUTH_SECRET","a".repeat(48));vi.stubEnv("AT_USERNAME","configured");vi.stubEnv("AT_API_KEY","configured");
++    vi.stubEnv("DRIVER_AUTH_SECRET","a".repeat(48));vi.stubEnv("E302_CONNECT_BASE_URL","https://connect.example.test");vi.stubEnv("E302_API_KEY","e302_live_test");
+     expect(driverPhoneSignInConfigured()).toBe(true);
+     expect(driverRegistrationConfigured()).toBe(false);
+     expect(driverServiceStatus()).toMatchObject({phoneSignInOpen:true,registrationOpen:false});
+   });
+   it("requires private storage and reviewed HTTPS policies before opening registration",()=>{
+     vi.stubEnv("NODE_ENV","production");vi.stubEnv("MIRELI_DEMO_MODE","false");
+-    Object.entries({DRIVER_AUTH_SECRET:"a".repeat(48),AT_USERNAME:"configured",AT_API_KEY:"configured",AWS_REGION:"eu-west-1",DRIVER_DOCUMENT_BUCKET:"private",DRIVER_POLICY_VERSION:POLICY_VERSION,DRIVER_PRIVACY_URL:`${origin}/privacy`,DRIVER_TERMS_URL:`${origin}/terms`}).forEach(([k,v])=>vi.stubEnv(k,v));
++    Object.entries({DRIVER_AUTH_SECRET:"a".repeat(48),E302_CONNECT_BASE_URL:"https://connect.example.test",E302_API_KEY:"e302_live_test",AWS_REGION:"eu-west-1",DRIVER_DOCUMENT_BUCKET:"private",DRIVER_POLICY_VERSION:POLICY_VERSION,DRIVER_PRIVACY_URL:`${origin}/privacy`,DRIVER_TERMS_URL:`${origin}/terms`}).forEach(([k,v])=>vi.stubEnv(k,v));
+     vi.stubEnv("DRIVER_SCAN_COMMAND","/usr/bin/clamscan");vi.stubEnv("DRIVER_COMPLIANCE_REVIEWERS","compliance@example.com");
+     // Every prerequisite is satisfied here, staff authentication included, so intake opens.
+     // Dropping any single prerequisite must close it again (private storage is checked next).
+diff --git a/tests/passenger-auth-route.test.ts b/tests/passenger-auth-route.test.ts
+index b5ae171..9dfd754 100644
+--- a/tests/passenger-auth-route.test.ts
++++ b/tests/passenger-auth-route.test.ts
+@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
+   encodeSession: vi.fn(() => "signed-passenger-session"),
+   verifyPassengerChallenge: vi.fn(),
+   consumePassengerChallenge: vi.fn(),
++  undoPassengerVerify: vi.fn(),
+   requestPassengerChallenge: vi.fn(),
+   issueCredit: vi.fn(),
+   audit: vi.fn(),
+@@ -57,12 +58,14 @@ vi.mock("@/lib/session", () => ({
+ vi.mock("@/lib/passenger-auth", () => ({
+   verifyPassengerChallenge: mocks.verifyPassengerChallenge,
+   consumePassengerChallenge: mocks.consumePassengerChallenge,
++  undoPassengerVerify: mocks.undoPassengerVerify,
+   requestPassengerChallenge: mocks.requestPassengerChallenge,
+ }));
+ vi.mock("@/lib/money", () => ({ issueCredit: mocks.issueCredit }));
+ vi.mock("@/lib/audit", () => ({ audit: mocks.audit }));
+ 
+ import { POST } from "@/app/api/auth/route";
++import { DriverError } from "@/lib/driver/errors";
+ import { decryptPassengerIdNumber, isEncryptedPassengerIdNumber } from "@/lib/passenger-pii";
+ 
+ const post = (body: unknown) => new NextRequest("https://mireli.example/api/auth", {
+@@ -126,6 +129,7 @@ beforeEach(() => {
+     email: null,
+   });
+   mocks.consumePassengerChallenge.mockResolvedValue(undefined);
++  mocks.undoPassengerVerify.mockResolvedValue(undefined);
+   mocks.getPassengerSession.mockResolvedValue(null);
+   mocks.platformConfigFindUnique.mockResolvedValue(null);
+   mocks.issueCredit.mockResolvedValue(undefined);
+@@ -157,6 +161,45 @@ describe("passenger authentication route", () => {
+     expect(await response.json()).toEqual({ needsName: true, needsPhone: true, identifier: "new@example.com" });
+     expect(mocks.transaction).not.toHaveBeenCalled();
+     expect(mocks.txPassengerCreate).not.toHaveBeenCalled();
++    expect(mocks.undoPassengerVerify).toHaveBeenCalledWith(expect.objectContaining({ id: "email-challenge" }));
++  });
++
++  it("undoes a Connect verify when a new phone passenger still needs a name", async () => {
++    mocks.verifyPassengerChallenge.mockResolvedValueOnce({
++      id: "sms-challenge",
++      channel: "passenger_sms",
++      phone: "+254712345678",
++      email: null,
++    });
++
++    const response = await POST(post({ step: "verify", challengeId: "sms-challenge", code: "123456" }));
++
++    expect(response.status).toBe(200);
++    expect(await response.json()).toEqual({ needsName: true, needsPhone: false, identifier: "+254712345678" });
++    expect(mocks.transaction).not.toHaveBeenCalled();
++    expect(mocks.undoPassengerVerify).toHaveBeenCalledWith(expect.objectContaining({ id: "sms-challenge" }));
++    expect(mocks.consumePassengerChallenge).not.toHaveBeenCalled();
++  });
++
++  it("does not create a passenger account or session when Connect consume fails", async () => {
++    // Existing passenger, so the account path needs no name input: verify runs,
++    // then consume must happen inside the transaction before any session exists.
++    mocks.passengerFindUnique.mockResolvedValueOnce(account);
++    mocks.consumePassengerChallenge.mockRejectedValueOnce(
++      new DriverError(503, "SMS_UNAVAILABLE", "The verification message could not be secured. Try again later."),
++    );
++
++    const response = await POST(post({ step: "verify", challengeId: "challenge-1", code: "123456" }));
++
++    expect(response.status).toBe(503);
++    expect((await response.json()).code).toBe("SMS_UNAVAILABLE");
++    // Fail closed: no new account is stored and no session cookie is issued.
++    expect(mocks.txPassengerCreate).not.toHaveBeenCalled();
++    expect(mocks.passengerCreate).not.toHaveBeenCalled();
++    const setCookie = response.headers.get("set-cookie") ?? "";
++    expect(setCookie).not.toContain("signed-passenger-session");
++    expect(mocks.audit).not.toHaveBeenCalledWith(expect.objectContaining({ action: "auth.login" }));
++    expect(mocks.audit).not.toHaveBeenCalledWith(expect.objectContaining({ action: "auth.signup" }));
+   });
+ 
+   it("creates an account for a new email passenger with a verified name and free mobile", async () => {
+diff --git a/tests/passenger-auth.test.ts b/tests/passenger-auth.test.ts
+index 98918d3..df62a65 100644
+--- a/tests/passenger-auth.test.ts
++++ b/tests/passenger-auth.test.ts
+@@ -20,7 +20,7 @@ vi.mock("@/lib/db", () => ({
+   },
+ }));
+ 
+-import { requestPassengerChallenge, verifyPassengerChallenge } from "@/lib/passenger-auth";
++import { consumePassengerChallenge, requestPassengerChallenge, verifyPassengerChallenge } from "@/lib/passenger-auth";
+ 
+ const hash = (id: string, code: string) =>
+   createHmac("sha256", process.env.DRIVER_AUTH_SECRET!).update(`${id}:${code}`).digest("hex");
+@@ -32,16 +32,25 @@ beforeEach(() => {
+   vi.stubEnv("VERCEL", "1");
+   vi.stubEnv("DRIVER_AUTH_SECRET", "a".repeat(48));
+   vi.stubEnv("SESSION_SECRET", "b".repeat(48));
+-  vi.stubEnv("AT_USERNAME", "mireli-test");
+-  vi.stubEnv("AT_API_KEY", "test-key");
++  vi.stubEnv("E302_CONNECT_BASE_URL", "https://connect.example.test");
++  vi.stubEnv("E302_API_KEY", "e302_live_test");
+   vi.stubEnv("BREVO_API_KEY", "test-key");
+   vi.stubEnv("BREVO_SENDER_EMAIL", "login@example.com");
+   mocks.rateUpsert.mockResolvedValue({ count: 1 });
+   mocks.challengeCreate.mockImplementation(async ({ data }) => data);
+   mocks.challengeUpdateMany.mockResolvedValue({ count: 1 });
+-  mocks.fetch.mockResolvedValue({
+-    ok: true,
+-    json: async () => ({ SMSMessageData: { Recipients: [{ statusCode: 101 }] }, messageId: "mail-id" }),
++  mocks.fetch.mockImplementation(async (url: string) => {
++    const u = String(url);
++    if (u.endsWith("/v1/otp/request")) {
++      return {
++        ok: true,
++        json: async () => ({ ok: true, challengeId: "c".repeat(48), expiresAt: new Date(Date.now() + 300000).toISOString(), cooldownSeconds: 60, messageId: "msg-1" }),
++      };
++    }
++    if (u.endsWith("/v1/otp/verify")) {
++      return { ok: true, json: async () => ({ ok: true, verified: true, challengeId: "c".repeat(48), phone: "+254712345678", purpose: "login" }) };
++    }
++    return { ok: true, json: async () => ({ messageId: "mail-id" }) };
+   });
+   vi.stubGlobal("fetch", mocks.fetch);
+ });
+@@ -52,18 +61,18 @@ afterEach(() => {
+ });
+ 
+ describe("passenger verification challenges", () => {
+-  it("sends a six-digit SMS code, stores only its hash, and never returns the code in production", async () => {
++  it("asks error302 Connect to send the SMS code and never returns the code in production", async () => {
+     const result = await requestPassengerChallenge("0712 345 678");
+-    const data = mocks.challengeCreate.mock.calls[0][0].data;
+-    const body = mocks.fetch.mock.calls[0][1].body as URLSearchParams;
+-    const code = body.get("message")?.match(/\b\d{6}\b/)?.[0];
++    const requestUrl = String(mocks.fetch.mock.calls[0][0]);
++    const requestBody = JSON.parse(mocks.fetch.mock.calls[0][1].body as string);
+ 
+     expect(result).not.toHaveProperty("demoCode");
+-    expect(result).toMatchObject({ challengeId: expect.stringMatching(/^[a-f0-9]{48}$/), cooldownSeconds: 60 });
+-    expect(data).toMatchObject({ channel: "passenger_sms", phone: "+254712345678", email: null });
+-    expect(code).toMatch(/^\d{6}$/);
+-    expect(data.codeHash).toBe(hash(result.challengeId, code!));
+-    expect(data.codeHash).not.toBe(code);
++    expect(result).toMatchObject({ challengeId: "c".repeat(48), cooldownSeconds: 60 });
++    // The code never enters Mireli: no local challenge row is created for SMS.
++    expect(mocks.challengeCreate).not.toHaveBeenCalled();
++    expect(requestUrl.endsWith("/v1/otp/request")).toBe(true);
++    expect(requestBody).toMatchObject({ phone: "+254712345678", purpose: "login", appName: "Mireli" });
++    expect(JSON.stringify(requestBody)).not.toMatch(/\b\d{6}\b/);
+     expect(mocks.fetch).toHaveBeenCalledOnce();
+   });
+ 
+@@ -78,10 +87,13 @@ describe("passenger verification challenges", () => {
+     expect(request.to).toEqual([{ email: "passenger@example.com" }]);
+   });
+ 
+-  it("returns a demo code only in explicitly enabled local demo mode", async () => {
++  it("returns a demo code only in explicitly enabled local demo mode with no Connect key", async () => {
+     vi.stubEnv("NODE_ENV", "development");
+     vi.stubEnv("MIRELI_DEMO_MODE", "true");
+     vi.stubEnv("VERCEL", "");
++    // No Connect key in this environment: the beforeEach stubs are removed.
++    vi.stubEnv("E302_CONNECT_BASE_URL", "");
++    vi.stubEnv("E302_API_KEY", "");
+ 
+     const result = await requestPassengerChallenge("0712345678");
+ 
+@@ -89,6 +101,20 @@ describe("passenger verification challenges", () => {
+     expect(mocks.fetch).not.toHaveBeenCalled();
+   });
+ 
++  it("uses Connect even in local demo mode when a Connect key is configured", async () => {
++    vi.stubEnv("NODE_ENV", "development");
++    vi.stubEnv("MIRELI_DEMO_MODE", "true");
++    vi.stubEnv("VERCEL", "");
++    // beforeEach already stubs E302_CONNECT_BASE_URL + E302_API_KEY.
++
++    const result = await requestPassengerChallenge("0712345678");
++
++    expect(result).not.toHaveProperty("demoCode");
++    expect(result).toMatchObject({ challengeId: "c".repeat(48), cooldownSeconds: 60 });
++    expect(mocks.challengeCreate).not.toHaveBeenCalled();
++    expect(mocks.fetch).toHaveBeenCalledOnce();
++  });
++
+   it("rate limits requests before creating a challenge or contacting a provider", async () => {
+     mocks.rateUpsert.mockResolvedValue({ count: 2 });
+ 
+@@ -97,23 +123,37 @@ describe("passenger verification challenges", () => {
+     expect(mocks.fetch).not.toHaveBeenCalled();
+   });
+ 
+-  it("invalidates the challenge when provider delivery fails", async () => {
+-    mocks.fetch.mockResolvedValue({ ok: false, json: async () => ({}) });
++  it("rejects the request when Connect delivery fails", async () => {
++    mocks.fetch.mockImplementation(async () => ({ ok: false, json: async () => ({}) }));
+ 
+-    await expect(requestPassengerChallenge("0712345678")).rejects.toMatchObject({ status: 503, code: "VERIFICATION_UNAVAILABLE" });
+-    expect(mocks.challengeUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
+-      where: expect.objectContaining({ consumedAt: null }),
+-      data: { consumedAt: expect.any(Date) },
+-    }));
++    await expect(requestPassengerChallenge("0712345678")).rejects.toMatchObject({ status: 503 });
++    expect(mocks.challengeCreate).not.toHaveBeenCalled();
+   });
+ 
+-  it("accepts only a valid passenger-scoped, unexpired code and denies driver challenges", async () => {
++  it("accepts a verified Connect phone code and still accepts only valid local email codes", async () => {
++    // Remote path: Connect verifies once and returns the canonical phone.
++    // Verify is single-use (no idempotent re-presentation): second-step
++    // account setup goes through undoVerifyOtp, not a second verify.
++    await expect(verifyPassengerChallenge("c".repeat(48), "123456")).resolves.toMatchObject({
++      channel: "passenger_sms",
++      phone: "+254712345678",
++    });
++    // Wrong or already-used code: Connect rejects (401 INVALID_CHALLENGE).
++    mocks.fetch.mockImplementation(async (url: string) => {
++      const u = String(url);
++      if (u.endsWith("/v1/otp/verify")) return { ok: false, json: async () => ({ error: "The code is invalid or expired.", code: "INVALID_CHALLENGE" }) };
++      return { ok: true, json: async () => ({ messageId: "mail-id" }) };
++    });
++    await expect(verifyPassengerChallenge("c".repeat(48), "000000")).rejects.toMatchObject({ status: 401, code: "INVALID_CHALLENGE" });
++
++    // Local email path keeps the existing hash/attempt behaviour.
+     const id = "a".repeat(48);
++    mocks.fetch.mockImplementation(async () => ({ ok: false, json: async () => ({}) }));
+     mocks.challengeFindUnique.mockResolvedValue({
+       id,
+-      channel: "passenger_sms",
+-      phone: "+254712345678",
+-      email: null,
++      channel: "passenger_email",
++      phone: null,
++      email: "passenger@example.com",
+       codeHash: hash(id, "123456"),
+       expiresAt: new Date(Date.now() + 60000),
+       consumedAt: null,
+@@ -122,11 +162,11 @@ describe("passenger verification challenges", () => {
+ 
+     await expect(verifyPassengerChallenge(id, "123456")).resolves.toMatchObject({
+       id,
+-      channel: "passenger_sms",
+-      phone: "+254712345678",
++      channel: "passenger_email",
++      email: "passenger@example.com",
+     });
+     expect(mocks.challengeUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
+-      where: expect.objectContaining({ channel: "passenger_sms", attempts: { lt: 5 } }),
++      where: expect.objectContaining({ channel: "passenger_email", attempts: { lt: 5 } }),
+       data: { attempts: { increment: 1 } },
+     }));
+ 
+@@ -143,6 +183,29 @@ describe("passenger verification challenges", () => {
+     await expect(verifyPassengerChallenge(id, "123456")).rejects.toMatchObject({ status: 401, code: "INVALID_CHALLENGE" });
+   });
+ 
++  it("fails closed when Connect cannot consume a verified phone challenge", async () => {
++    // No local row: this is a remote Connect challenge. A failed consume must
++    // throw (503), never pass silently, so the account transaction can roll back
++    // and no session can be issued against a still-replayable code.
++    mocks.fetch.mockImplementation(async (url: string) => {
++      const u = String(url);
++      if (u.endsWith("/v1/otp/consume")) {
++        return { ok: false, json: async () => ({ error: "Connect unavailable", code: "INTERNAL" }) };
++      }
++      return { ok: true, json: async () => ({}) };
++    });
++    const tx = { driverAuthChallenge: { findUnique: async () => null } };
++
++    await expect(
++      consumePassengerChallenge(tx as never, {
++        id: "c".repeat(48),
++        channel: "passenger_sms",
++        phone: "+254712345678",
++        email: null,
++      }),
++    ).rejects.toMatchObject({ status: 503, code: "SMS_UNAVAILABLE" });
++  });
++
+   it("does not accept a code after the challenge expires or its attempt budget is spent", async () => {
+     const id = "b".repeat(48);
+     mocks.challengeFindUnique.mockResolvedValue({
